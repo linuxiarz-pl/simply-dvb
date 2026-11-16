@@ -85,7 +85,13 @@ pub async fn login(
     let ttl = state.settings().session_hours as i64 * 3600;
     state
         .db
-        .create_session(&auth::token_hash(&token), user.id, ttl, &ip.to_string())
+        .create_session(
+            &auth::token_hash(&token),
+            user.id,
+            ttl,
+            &ip.to_string(),
+            &user_agent(&headers),
+        )
         .await?;
     tracing::info!(target: "access", "signed in {} from {ip} ({})", user.username, user_agent(&headers));
     let secure = headers
@@ -117,6 +123,364 @@ pub async fn logout(
 
 pub async fn me(Extension(CurrentUser(u)): Extension<CurrentUser>) -> Js {
     Json(json!(u))
+}
+
+fn require_admin(u: &crate::db::User) -> Result<(), ApiError> {
+    if u.role == "admin" {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden())
+    }
+}
+
+/// Short public id of a session (its hash is the database key; the token itself is never stored).
+fn session_id(hash: &str) -> String {
+    hash.chars().take(16).collect()
+}
+
+#[derive(Deserialize)]
+pub struct SessionsQuery {
+    #[serde(default)]
+    all: bool,
+}
+
+/// Signed-in browsers of the current user (administrators: of everybody with `?all=1`).
+pub async fn my_sessions(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    headers: HeaderMap,
+    Query(q): Query<SessionsQuery>,
+) -> ApiResult<Value> {
+    let current = auth::cookie_value(&headers, SESSION_COOKIE)
+        .map(|t| auth::token_hash(&t))
+        .unwrap_or_default();
+    let filter = if q.all && u.role == "admin" {
+        None
+    } else {
+        Some(u.id)
+    };
+    let list: Vec<Value> = state
+        .db
+        .sessions(filter)
+        .await?
+        .into_iter()
+        .map(|s| {
+            json!({
+                "id": session_id(&s.token_hash),
+                "user": s.username,
+                "device": crate::clients::device_name(&s.user_agent),
+                "user_agent": s.user_agent,
+                "ip": s.ip,
+                "created": s.created_at,
+                "last_seen": if s.last_seen > 0 { s.last_seen } else { s.created_at },
+                "expires": s.expires_at,
+                "current": s.token_hash == current,
+            })
+        })
+        .collect();
+    Ok(Json(json!(list)))
+}
+
+/// Signs one browser out (own sessions; administrators: any).
+pub async fn end_session(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let owner = if u.role == "admin" { None } else { Some(u.id) };
+    let n = state.db.delete_session_prefix(&id, owner).await?;
+    if n == 0 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such session".into()));
+    }
+    tracing::info!(target: "access", "{} ended session {id}", u.username);
+    ok()
+}
+
+/// Signs the current user out everywhere except this browser.
+pub async fn end_other_sessions(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let current = auth::cookie_value(&headers, SESSION_COOKIE)
+        .map(|t| auth::token_hash(&t))
+        .unwrap_or_default();
+    let n = state.db.delete_other_sessions(u.id, &current).await?;
+    tracing::info!(target: "access", "{} signed out {n} other session(s)", u.username);
+    Ok(Json(json!({"ok": true, "ended": n})))
+}
+
+/// Downloads a consistent copy of the database (administrators).
+pub async fn backup_download(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+) -> Result<Response, ApiError> {
+    require_admin(&u)?;
+    let dir = state.opts.data_dir.join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| ApiError::bad(e.to_string()))?;
+    let name = format!(
+        "simply-dvb-{}.db",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    );
+    let path = dir.join(format!(".download-{name}"));
+    let _ = std::fs::remove_file(&path);
+    state.db.backup_to(&path).await?;
+    let data = tokio::fs::read(&path)
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    let _ = std::fs::remove_file(&path);
+    tracing::info!(target: "access", "{} downloaded a database backup ({} bytes)", u.username, data.len());
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/vnd.sqlite3".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct ViewingQuery {
+    #[serde(default = "default_days")]
+    days: i64,
+}
+
+fn default_days() -> i64 {
+    7
+}
+
+/// Viewing statistics from the watch history (administrators).
+pub async fn viewing_stats(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    Query(q): Query<ViewingQuery>,
+) -> ApiResult<Value> {
+    require_admin(&u)?;
+    let days = q.days.clamp(1, 366);
+    let to = now();
+    let from = to - days * 86_400;
+    let mut list = state.db.watch_history(from, to).await?;
+    // sessions running right now count too
+    for c in state.clients.list() {
+        if c.kind != "recording" {
+            list.push(crate::db::WatchRecord {
+                channel_id: Some(c.channel_id),
+                channel_name: c.channel_name.clone(),
+                kind: c.kind.clone(),
+                who: c.who.clone(),
+                ip: c.ip.clone(),
+                device: crate::clients::device_name(&c.user_agent),
+                started: c.started,
+                ended: to,
+                bytes: c.bytes.load(Ordering::Relaxed) as i64,
+            });
+        }
+    }
+    #[derive(Default)]
+    struct Agg {
+        secs: i64,
+        sessions: i64,
+        bytes: i64,
+    }
+    let mut by_channel: HashMap<String, Agg> = HashMap::new();
+    let mut by_who: HashMap<String, Agg> = HashMap::new();
+    let mut by_device: HashMap<String, Agg> = HashMap::new();
+    let mut by_kind: HashMap<String, Agg> = HashMap::new();
+    let mut by_hour = [0i64; 24];
+    let mut by_day: std::collections::BTreeMap<String, i64> = Default::default();
+    let mut total = Agg::default();
+    let offset = chrono::Local::now().offset().local_minus_utc() as i64;
+    for w in &list {
+        let (a, b) = (w.started.max(from), w.ended.min(to));
+        if b <= a {
+            continue;
+        }
+        let secs = b - a;
+        for (map, key) in [
+            (&mut by_channel, w.channel_name.clone()),
+            (
+                &mut by_who,
+                if w.who.is_empty() {
+                    w.ip.clone()
+                } else {
+                    w.who.clone()
+                },
+            ),
+            (
+                &mut by_device,
+                if w.device.is_empty() {
+                    "?".into()
+                } else {
+                    w.device.clone()
+                },
+            ),
+            (&mut by_kind, w.kind.clone()),
+        ] {
+            let e = map.entry(key).or_default();
+            e.secs += secs;
+            e.sessions += 1;
+            e.bytes += w.bytes;
+        }
+        total.secs += secs;
+        total.sessions += 1;
+        total.bytes += w.bytes;
+        // spread the time over local hours of the day and days
+        let mut t = a;
+        while t < b {
+            let local = t + offset;
+            let hour_end = (local / 3600 + 1) * 3600 - offset;
+            let seg = hour_end.min(b) - t;
+            by_hour[((local / 3600) % 24) as usize] += seg;
+            let day = chrono::DateTime::from_timestamp(local, 0)
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            *by_day.entry(day).or_default() += seg;
+            t += seg;
+        }
+    }
+    let top = |m: HashMap<String, Agg>, n: usize| {
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1.secs));
+        v.into_iter()
+            .take(n)
+            .map(|(k, a)| json!({"name": k, "seconds": a.secs, "sessions": a.sessions, "bytes": a.bytes}))
+            .collect::<Vec<_>>()
+    };
+    Ok(Json(json!({
+        "days": days,
+        "total": {"seconds": total.secs, "sessions": total.sessions, "bytes": total.bytes},
+        "channels": top(by_channel, 20),
+        "users": top(by_who, 20),
+        "devices": top(by_device, 20),
+        "protocols": top(by_kind, 5),
+        "hours": by_hour,
+        "per_day": by_day.into_iter().map(|(d, s)| json!({"day": d, "seconds": s})).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn viewing_stats_clear(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+) -> ApiResult<Value> {
+    require_admin(&u)?;
+    let n = state.db.clear_watch_history().await?;
+    Ok(Json(json!({"ok": true, "deleted": n})))
+}
+
+#[derive(Deserialize)]
+pub struct HoldReq {
+    mux_id: i64,
+    /// 0 = release
+    #[serde(default = "default_hold")]
+    seconds: u64,
+}
+
+fn default_hold() -> u64 {
+    90
+}
+
+/// Antenna meter: keeps a multiplex tuned (without a viewer) so its signal can be watched
+/// while aligning the antenna. The page renews the hold; it ends by itself afterwards.
+pub async fn signal_hold(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    Json(r): Json<HoldReq>,
+) -> ApiResult<Value> {
+    require_admin(&u)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(r.seconds.min(600));
+    let renewing = {
+        let mut m = state.signal_hold.lock().unwrap();
+        if r.seconds == 0 {
+            m.remove(&r.mux_id);
+            return ok();
+        }
+        m.insert(r.mux_id, deadline).is_some()
+    };
+    if renewing {
+        return ok();
+    }
+    let mux = state
+        .db
+        .mux(r.mux_id)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such mux".into()))?;
+    let mut sub = match state
+        .tuners
+        .subscribe_pids(&mux, crate::tuner::Priority::Normal, Some(vec![]))
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            state.signal_hold.lock().unwrap().remove(&r.mux_id);
+            return Err(ApiError::bad(format!("{e:#}")));
+        }
+    };
+    tracing::info!(
+        "antenna meter: holding {} for {}",
+        mux.params().describe(),
+        u.username
+    );
+    let st = state.clone();
+    let id = r.mux_id;
+    tokio::spawn(async move {
+        loop {
+            let until = st.signal_hold.lock().unwrap().get(&id).copied();
+            match until {
+                Some(t) if t > std::time::Instant::now() => {}
+                _ => break,
+            }
+            if let Ok(None) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), sub.recv()).await
+            {
+                break; // tuner taken over / stopped
+            }
+        }
+        st.signal_hold.lock().unwrap().remove(&id);
+        tracing::info!("antenna meter: released mux #{id}");
+    });
+    ok()
+}
+
+fn prefs_key(user_id: i64) -> String {
+    format!("prefs:user:{user_id}")
+}
+
+/// Personal panel settings (language, theme, filters…) kept with the user account so they
+/// follow the user to every browser and device.
+pub async fn my_prefs(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+) -> ApiResult<Value> {
+    let v = state
+        .db
+        .get_setting(&prefs_key(u.id))
+        .await?
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    Ok(Json(v))
+}
+
+pub async fn save_my_prefs(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    Json(v): Json<serde_json::Map<String, Value>>,
+) -> ApiResult<Value> {
+    if v.len() > 32
+        || v.iter()
+            .any(|(k, x)| !k.starts_with("sdvb-") || k.len() > 40 || !x.is_string())
+    {
+        return Err(ApiError::bad("unexpected preference keys"));
+    }
+    let s = serde_json::to_string(&v).map_err(|e| ApiError::bad(e.to_string()))?;
+    if s.len() > 32 * 1024 {
+        return Err(ApiError::bad("preferences too large"));
+    }
+    state.db.set_setting(&prefs_key(u.id), &s).await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]

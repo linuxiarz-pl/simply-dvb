@@ -124,6 +124,12 @@ impl Source for VirtualSource {
             snr_db: self.locked.then_some(28.5),
             snr_pct: None,
             uncorrected: self.locked.then_some(0),
+            has_viterbi: self.locked,
+            has_sync: self.locked,
+            post_bit_errors: self.locked.then_some(0),
+            post_bit_total: self.locked.then_some(0),
+            block_total: None,
+            ber: self.locked.then_some(0.0),
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Native Linux DVB API v5 support (frontend, demux, dvr) via ioctl.
 //! Tested hardware: Silicon Labs Si2168 (DVB-T/T2/C) with an Si2157 tuner.
 
-use super::{DeliverySystem, SignalStatus, Source, TuneParams};
+use super::{DeliverySystem, DeviceDetails, SignalStatus, Source, TuneParams, TunedInfo};
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -20,6 +20,10 @@ const FE_SET_PROPERTY: u64 = 0x4008_6f52;
 #[cfg(target_pointer_width = "32")]
 const FE_GET_PROPERTY: u64 = 0x8008_6f53;
 const DMX_STOP: u64 = 0x6f2a;
+const DMX_START: u64 = 0x6f29;
+/// _IOW('o', 51, __u16) / _IOW('o', 52, __u16)
+const DMX_ADD_PID: u64 = 0x4002_6f33;
+const DMX_REMOVE_PID: u64 = 0x4002_6f34;
 const DMX_SET_PES_FILTER: u64 = 0x4014_6f2c;
 const BATCH_BYTES: usize = 188 * 256;
 const BATCH_WAIT: Duration = Duration::from_millis(15);
@@ -41,7 +45,10 @@ const DTV_STREAM_ID: u32 = 42;
 const DTV_ENUM_DELSYS: u32 = 44;
 const DTV_STAT_SIGNAL_STRENGTH: u32 = 62;
 const DTV_STAT_CNR: u32 = 63;
+const DTV_STAT_POST_ERROR_BIT_COUNT: u32 = 66;
+const DTV_STAT_POST_TOTAL_BIT_COUNT: u32 = 67;
 const DTV_STAT_ERROR_BLOCK_COUNT: u32 = 68;
+const DTV_STAT_TOTAL_BLOCK_COUNT: u32 = 69;
 
 const SYS_DVBC_ANNEX_A: u32 = 1;
 const SYS_DVBT: u32 = 3;
@@ -59,6 +66,8 @@ const NO_STREAM_ID_FILTER: u32 = u32::MAX;
 
 const FE_HAS_SIGNAL: u32 = 0x01;
 const FE_HAS_CARRIER: u32 = 0x02;
+const FE_HAS_VITERBI: u32 = 0x04;
+const FE_HAS_SYNC: u32 = 0x08;
 const FE_HAS_LOCK: u32 = 0x10;
 
 const FE_SCALE_DECIBEL: u8 = 1;
@@ -213,6 +222,10 @@ pub struct LinuxSource {
     demux: Option<OwnedFd>,
     dvr: Option<OwnedFd>,
     overflows: u64,
+    /// PIDs passed by the kernel demux (None = whole multiplex).
+    pids: Option<std::collections::BTreeSet<u16>>,
+    /// The driver refused PID lists – stay on the whole multiplex.
+    pid_filter_failed: bool,
 }
 
 impl LinuxSource {
@@ -228,6 +241,8 @@ impl LinuxSource {
             demux: None,
             dvr: None,
             overflows: 0,
+            pids: None,
+            pid_filter_failed: false,
         })
     }
 
@@ -271,6 +286,47 @@ impl LinuxSource {
         self.demux = Some(dmx);
         self.dvr = Some(dvr);
         Ok(())
+    }
+}
+
+impl LinuxSource {
+    fn pes_filter(&self, pid: u16, start: bool) -> std::io::Result<()> {
+        let Some(dmx) = &self.demux else {
+            return Ok(());
+        };
+        let mut f = DmxPesFilterParams {
+            pid,
+            input: 0,
+            output: 2,
+            pes_type: 20,
+            flags: if start { 4 } else { 0 },
+        };
+        unsafe { ioctl(dmx, DMX_SET_PES_FILTER, &mut f) }
+    }
+
+    fn pid_op(&self, op: u64, pid: u16) -> std::io::Result<()> {
+        let Some(dmx) = &self.demux else {
+            return Ok(());
+        };
+        let mut p = pid;
+        unsafe { ioctl(dmx, op, &mut p) }
+    }
+
+    fn raw(&self, op: u64) {
+        if let Some(d) = &self.demux {
+            unsafe {
+                let _ = libc::ioctl(d.as_raw_fd(), op as _);
+            }
+        }
+    }
+
+    /// Back to the whole multiplex (also the fallback after any PID-list error).
+    fn full_ts(&mut self) {
+        self.raw(DMX_STOP);
+        if let Err(e) = self.pes_filter(0x2000, true) {
+            tracing::warn!("{}: DMX_SET_PES_FILTER (full TS): {e}", self.path);
+        }
+        self.pids = None;
     }
 }
 
@@ -350,6 +406,217 @@ impl Source for LinuxSource {
     fn status(&mut self) -> SignalStatus {
         self.read_status_full()
     }
+
+    fn set_pids(&mut self, pids: Option<&[u16]>) -> bool {
+        if self.demux.is_none() || self.pid_filter_failed {
+            return false;
+        }
+        let Some(list) = pids.filter(|l| !l.is_empty()) else {
+            if self.pids.is_some() {
+                self.full_ts();
+            }
+            return true;
+        };
+        let want: std::collections::BTreeSet<u16> = list.iter().copied().collect();
+        if self.pids.as_ref() == Some(&want) {
+            return true;
+        }
+        let result = match self.pids.clone() {
+            // switching from the whole multiplex: one short restart of the demux
+            None => (|| -> std::io::Result<()> {
+                self.raw(DMX_STOP);
+                let mut it = want.iter();
+                self.pes_filter(*it.next().unwrap(), false)?;
+                for p in it {
+                    self.pid_op(DMX_ADD_PID, *p)?;
+                }
+                if unsafe { libc::ioctl(self.demux.as_ref().unwrap().as_raw_fd(), DMX_START as _) }
+                    < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })(),
+            // already filtering: add/remove without interrupting the running stream
+            Some(cur) => (|| -> std::io::Result<()> {
+                for p in want.difference(&cur) {
+                    self.pid_op(DMX_ADD_PID, *p)?;
+                }
+                for p in cur.difference(&want) {
+                    self.pid_op(DMX_REMOVE_PID, *p)?;
+                }
+                Ok(())
+            })(),
+        };
+        match result {
+            Ok(()) => {
+                tracing::debug!("{}: PID filter {:?}", self.path, want);
+                self.pids = Some(want);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "{}: kernel PID filtering not available ({e}) – reading the whole multiplex",
+                    self.path
+                );
+                self.pid_filter_failed = true;
+                self.full_ts();
+                false
+            }
+        }
+    }
+
+    fn tuned_info(&mut self) -> Option<TunedInfo> {
+        let mut props = [
+            DtvProperty::new(DTV_MODULATION, 0),
+            DtvProperty::new(DTV_CODE_RATE_HP, 0),
+            DtvProperty::new(DTV_GUARD_INTERVAL, 0),
+            DtvProperty::new(DTV_TRANSMISSION_MODE, 0),
+        ];
+        get_props(&self.fe, &mut props).ok()?;
+        let v = |p: &DtvProperty| {
+            let u = p.u;
+            u32::from_ne_bytes([u[0], u[1], u[2], u[3]])
+        };
+        let modulation = match v(&props[0]) {
+            0 => Some("QPSK"),
+            1 => Some("QAM-16"),
+            2 => Some("QAM-32"),
+            3 => Some("QAM-64"),
+            4 => Some("QAM-128"),
+            5 => Some("QAM-256"),
+            _ => None,
+        };
+        let code_rate = match v(&props[1]) {
+            1 => Some("1/2"),
+            2 => Some("2/3"),
+            3 => Some("3/4"),
+            4 => Some("4/5"),
+            5 => Some("5/6"),
+            6 => Some("6/7"),
+            7 => Some("7/8"),
+            8 => Some("8/9"),
+            10 => Some("3/5"),
+            11 => Some("9/10"),
+            12 => Some("2/5"),
+            13 => Some("1/3"),
+            _ => None,
+        };
+        let guard_interval = match v(&props[2]) {
+            0 => Some("1/32"),
+            1 => Some("1/16"),
+            2 => Some("1/8"),
+            3 => Some("1/4"),
+            5 => Some("1/128"),
+            6 => Some("19/128"),
+            7 => Some("19/256"),
+            _ => None,
+        };
+        let transmission_mode = match v(&props[3]) {
+            0 => Some("2k"),
+            1 => Some("8k"),
+            3 => Some("4k"),
+            4 => Some("1k"),
+            5 => Some("16k"),
+            6 => Some("32k"),
+            _ => None,
+        };
+        let t = TunedInfo {
+            modulation: modulation.map(Into::into),
+            code_rate: code_rate.map(Into::into),
+            guard_interval: guard_interval.map(Into::into),
+            transmission_mode: transmission_mode.map(Into::into),
+        };
+        (t != TunedInfo::default()).then_some(t)
+    }
+}
+
+/// Bus/driver/product from sysfs and the frequency range/capabilities from FE_GET_INFO.
+pub fn details(adapter_path: &str) -> DeviceDetails {
+    let mut d = DeviceDetails::default();
+    let num = adapter_path
+        .rsplit("adapter")
+        .next()
+        .and_then(|n| n.parse::<u32>().ok());
+    if let Ok(fe) = open_dev(
+        &format!("{adapter_path}/frontend0"),
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    ) {
+        let mut info = FeInfo {
+            name: [0; 128],
+            rest: [0; 10],
+        };
+        if unsafe { ioctl(&fe, FE_GET_INFO, &mut info) }.is_ok() {
+            // terrestrial/cable frontends report Hz
+            if info.rest[1] > 0 {
+                d.freq_min_mhz = Some(info.rest[1] as f64 / 1e6);
+            }
+            if info.rest[2] > 0 {
+                d.freq_max_mhz = Some(info.rest[2] as f64 / 1e6);
+            }
+            let caps = info.rest[9];
+            for (bit, name) in [
+                (0x1, "inversion auto"),
+                (0x200, "FEC auto"),
+                (0x10000, "QAM auto"),
+                (0x20000, "transmission mode auto"),
+                (0x40000, "bandwidth auto"),
+                (0x80000, "guard interval auto"),
+                (0x100000, "hierarchy auto"),
+                (0x10000000, "multistream (PLP)"),
+                (0x20000000, "2nd generation (T2/C2/S2)"),
+            ] {
+                if caps & bit != 0 {
+                    d.caps.push(name.into());
+                }
+            }
+        }
+    }
+    let Some(num) = num else {
+        return d;
+    };
+    let dev = std::path::PathBuf::from(format!("/sys/class/dvb/dvb{num}.frontend0/device"));
+    let link_name = |p: std::path::PathBuf| {
+        std::fs::read_link(p)
+            .ok()
+            .and_then(|l| l.file_name().map(|n| n.to_string_lossy().to_string()))
+    };
+    d.driver = link_name(dev.join("driver"));
+    d.bus = link_name(dev.join("subsystem"));
+    let read = |p: std::path::PathBuf| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    match d.bus.as_deref() {
+        Some("usb") => {
+            // the frontend hangs off a USB interface; vendor data sits on its parent device
+            let base = std::fs::canonicalize(&dev).unwrap_or(dev.clone());
+            let usb = if base.join("idVendor").exists() {
+                base
+            } else {
+                base.parent().map(|p| p.to_path_buf()).unwrap_or(base)
+            };
+            d.vendor = read(usb.join("manufacturer"));
+            d.product = read(usb.join("product"));
+            d.usb_speed = read(usb.join("speed"));
+            if let (Some(v), Some(p)) = (read(usb.join("idVendor")), read(usb.join("idProduct"))) {
+                d.ids = Some(format!("{v}:{p}"));
+            }
+        }
+        Some("pci") => {
+            let hex = |p| read(dev.join(p)).map(|s| s.trim_start_matches("0x").to_string());
+            if let (Some(v), Some(p)) = (hex("vendor"), hex("device")) {
+                d.ids = Some(format!("{v}:{p}"));
+            }
+            if let (Some(v), Some(p)) = (hex("subsystem_vendor"), hex("subsystem_device")) {
+                d.product = Some(format!("subsystem {v}:{p}"));
+            }
+        }
+        _ => {}
+    }
+    d
 }
 
 impl LinuxSource {
@@ -410,12 +677,17 @@ impl LinuxSource {
             locked: st & FE_HAS_LOCK != 0,
             has_signal: st & FE_HAS_SIGNAL != 0,
             has_carrier: st & FE_HAS_CARRIER != 0,
+            has_viterbi: st & FE_HAS_VITERBI != 0,
+            has_sync: st & FE_HAS_SYNC != 0,
             ..Default::default()
         };
         let mut props = [
             DtvProperty::new(DTV_STAT_SIGNAL_STRENGTH, 0),
             DtvProperty::new(DTV_STAT_CNR, 0),
             DtvProperty::new(DTV_STAT_ERROR_BLOCK_COUNT, 0),
+            DtvProperty::new(DTV_STAT_POST_ERROR_BIT_COUNT, 0),
+            DtvProperty::new(DTV_STAT_POST_TOTAL_BIT_COUNT, 0),
+            DtvProperty::new(DTV_STAT_TOTAL_BLOCK_COUNT, 0),
         ];
         if get_props(&self.fe, &mut props).is_ok() {
             for (i, p) in props.iter().enumerate() {
@@ -431,6 +703,9 @@ impl LinuxSource {
                     (1, FE_SCALE_DECIBEL) => s.snr_db = Some(raw as i64 as f64 / 1000.0),
                     (1, FE_SCALE_RELATIVE) => s.snr_pct = Some(raw as f64 * 100.0 / 65535.0),
                     (2, FE_SCALE_COUNTER) => s.uncorrected = Some(raw),
+                    (3, FE_SCALE_COUNTER) => s.post_bit_errors = Some(raw),
+                    (4, FE_SCALE_COUNTER) => s.post_bit_total = Some(raw),
+                    (5, FE_SCALE_COUNTER) => s.block_total = Some(raw),
                     _ => {}
                 }
             }

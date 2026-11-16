@@ -41,9 +41,87 @@ pub struct Active {
     bitrate: AtomicU64,
     started: Instant,
     state: watch::Receiver<TuneState>,
+    ts: Mutex<TsStatus>,
+    tuned: Mutex<Option<dvb::TunedInfo>>,
+    /// PIDs each subscription needs (None = whole multiplex) and a change counter.
+    wanted: Mutex<HashMap<u64, Option<Vec<u16>>>>,
+    wanted_ver: AtomicU64,
+    /// Whether the source is currently limited to a PID list.
+    pub filtered: AtomicBool,
+}
+
+/// Transport stream health of the tuned multiplex (counted since tuning).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TsStatus {
+    pub packets: u64,
+    /// Continuity counter jumps = lost/damaged packets.
+    pub cc_errors: u64,
+    /// Packets flagged by the demodulator as uncorrectable (transport error indicator).
+    pub tei_errors: u64,
+    /// Stuffing packets (PID 0x1FFF), i.e. unused capacity.
+    pub null_packets: u64,
+    /// Packets with scrambled payload.
+    pub scrambled: u64,
+    /// Distinct PIDs seen.
+    pub pids: usize,
+}
+
+/// Per-packet checks for [`TsStatus`].
+struct TsCheck {
+    last_cc: Vec<u8>,
+    st: TsStatus,
+}
+
+impl TsCheck {
+    fn new() -> Self {
+        TsCheck {
+            last_cc: vec![0xFF; 8192],
+            st: TsStatus::default(),
+        }
+    }
+
+    fn push(&mut self, p: &[u8]) {
+        if p.len() < 4 {
+            return;
+        }
+        self.st.packets += 1;
+        if p[1] & 0x80 != 0 {
+            self.st.tei_errors += 1;
+            return;
+        }
+        let pid = (((p[1] & 0x1F) as usize) << 8) | p[2] as usize;
+        if pid == 0x1FFF {
+            self.st.null_packets += 1;
+            return;
+        }
+        if p[3] & 0xC0 != 0 {
+            self.st.scrambled += 1;
+        }
+        let afc = (p[3] >> 4) & 3;
+        let cc = p[3] & 0x0F;
+        let prev = self.last_cc[pid];
+        if prev == 0xFF {
+            self.st.pids += 1;
+            self.last_cc[pid] = cc;
+            return;
+        }
+        // discontinuity indicator in the adaptation field resets the counter
+        let discontinuity = afc & 2 != 0 && p.len() > 5 && p[4] > 0 && p[5] & 0x80 != 0;
+        if afc & 1 != 0 {
+            // payload: counter must advance by one (a single duplicate is allowed)
+            if !discontinuity && cc != (prev + 1) & 0x0F && cc != prev {
+                self.st.cc_errors += 1;
+            }
+        }
+        self.last_cc[pid] = cc;
+    }
 }
 
 impl Active {
+    fn declare(&self, id: u64, pids: Option<Vec<u16>>) {
+        self.wanted.lock().unwrap().insert(id, pids);
+        self.wanted_ver.fetch_add(1, Ordering::Relaxed);
+    }
     fn max_priority(&self) -> Option<Priority> {
         self.subs.lock().unwrap().values().copied().max()
     }
@@ -116,8 +194,30 @@ impl Subscription {
     }
 }
 
+impl Subscription {
+    /// Declares the PIDs this client needs (`None` = the whole multiplex, the default).
+    /// The tuner then reads only the union of all clients' PIDs plus the SI tables.
+    pub fn want_pids(&self, pids: Option<Vec<u16>>) {
+        let mut w = self.active.wanted.lock().unwrap();
+        if w.get(&self.id) != Some(&pids) {
+            w.insert(self.id, pids);
+            self.active.wanted_ver.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
+        if self
+            .active
+            .wanted
+            .lock()
+            .unwrap()
+            .remove(&self.id)
+            .is_some()
+        {
+            self.active.wanted_ver.fetch_add(1, Ordering::Relaxed);
+        }
         let mut subs = self.active.subs.lock().unwrap();
         subs.remove(&self.id);
         if subs.is_empty() {
@@ -138,6 +238,7 @@ pub struct SlotStatus {
     pub priority: u64,
     pub last_error: String,
     pub active: Option<ActiveStatus>,
+    pub device: dvb::DeviceDetails,
 }
 
 #[derive(Serialize)]
@@ -150,6 +251,10 @@ pub struct ActiveStatus {
     pub signal: SignalStatus,
     pub bitrate_bps: u64,
     pub uptime_secs: u64,
+    pub ts: TsStatus,
+    pub tuned: Option<dvb::TunedInfo>,
+    /// Only the PIDs clients need are read (bitrate and TS counters cover just those).
+    pub pid_filtered: bool,
 }
 
 /// Channel for PMTs seen while streaming: (mux id, PMTs).
@@ -160,6 +265,8 @@ pub struct TunerManager {
     next_id: AtomicU64,
     epg_tx: mpsc::UnboundedSender<(i64, Vec<EpgItem>)>,
     pub epg_enabled: AtomicBool,
+    /// Kernel PID filtering (only the PIDs clients need are read from the tuner).
+    pub pid_filter: Arc<AtomicBool>,
     pub linger: Mutex<Duration>,
     /// Receives the PMTs seen while streaming (mux id, PMTs) so service stream
     /// lists stay current even when a scan timed out before a PMT arrived.
@@ -173,6 +280,7 @@ impl TunerManager {
             next_id: AtomicU64::new(1),
             epg_tx,
             epg_enabled: AtomicBool::new(true),
+            pid_filter: Arc::new(AtomicBool::new(true)),
             linger: Mutex::new(Duration::from_secs(8)),
             pmt_tx: Mutex::new(None),
         })
@@ -238,6 +346,9 @@ impl TunerManager {
                         signal,
                         bitrate_bps: a.bitrate.load(Ordering::Relaxed),
                         uptime_secs: a.started.elapsed().as_secs(),
+                        ts: a.ts.lock().unwrap().clone(),
+                        tuned: a.tuned.lock().unwrap().clone(),
+                        pid_filtered: a.filtered.load(Ordering::Relaxed),
                     }
                 });
                 SlotStatus {
@@ -256,6 +367,7 @@ impl TunerManager {
                     priority: s.priority.load(Ordering::Relaxed),
                     last_error: s.last_error.lock().unwrap().clone(),
                     active,
+                    device: dvb::device_details(&s.info),
                 }
             })
             .collect()
@@ -362,8 +474,19 @@ impl TunerManager {
         Ok(ScanGuard((*slot).clone()))
     }
 
-    /// Joins a multiplex (sharing) or tunes a free adapter.
+    /// Joins a multiplex (sharing) or tunes a free adapter; the client gets the whole multiplex.
     pub async fn subscribe(self: &Arc<Self>, mux: &Mux, prio: Priority) -> Result<Subscription> {
+        self.subscribe_pids(mux, prio, None).await
+    }
+
+    /// Like [`subscribe`](Self::subscribe), declaring the PIDs the client needs up front
+    /// (`Some(vec![])` = only the SI tables, e.g. EPG collection).
+    pub async fn subscribe_pids(
+        self: &Arc<Self>,
+        mux: &Mux,
+        prio: Priority,
+        pids: Option<Vec<u16>>,
+    ) -> Result<Subscription> {
         let params = mux.params();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // A background scan gives way to anything a user (or a recording) asked for.
@@ -390,6 +513,7 @@ impl TunerManager {
                         && !x.is_stopped()
                         && !matches!(&*x.state.borrow(), TuneState::Failed(_))
                     {
+                        x.declare(id, pids.clone());
                         x.subs.lock().unwrap().insert(id, prio);
                         *x.idle_since.lock().unwrap() = None;
                         found = Some((x.clone(), s.info.id.clone()));
@@ -402,6 +526,7 @@ impl TunerManager {
                 None => {
                     let slot = self.pick_slot(&slots, &params, prio)?;
                     let active = self.start(&slot, mux.id, params.clone());
+                    active.declare(id, pids.clone());
                     active.subs.lock().unwrap().insert(id, prio);
                     (active, slot.info.id.clone())
                 }
@@ -498,6 +623,11 @@ impl TunerManager {
             subs: Mutex::new(HashMap::new()),
             idle_since: Mutex::new(None),
             signal: Mutex::new(SignalStatus::default()),
+            ts: Mutex::new(TsStatus::default()),
+            tuned: Mutex::new(None),
+            wanted: Mutex::new(HashMap::new()),
+            wanted_ver: AtomicU64::new(0),
+            filtered: AtomicBool::new(false),
             bitrate: AtomicU64::new(0),
             started: Instant::now(),
             state: state_rx,
@@ -508,6 +638,7 @@ impl TunerManager {
         let a = active.clone();
         let epg_tx = self.epg_tx.clone();
         let collect_eit = self.epg_enabled.load(Ordering::Relaxed);
+        let pid_filter = self.pid_filter.clone();
         let pmt_tx = self.pmt_tx.lock().unwrap().clone();
         let slot2 = slot.clone();
         let handle = std::thread::Builder::new()
@@ -516,7 +647,15 @@ impl TunerManager {
                 if let Some(p) = prev {
                     let _ = p.join();
                 }
-                let r = reader_thread(&info, &a, &state_tx, epg_tx, pmt_tx, collect_eit);
+                let r = reader_thread(
+                    &info,
+                    &a,
+                    &state_tx,
+                    epg_tx,
+                    pmt_tx,
+                    collect_eit,
+                    &pid_filter,
+                );
                 if let Err(e) = r {
                     let msg = format!("{e:#}");
                     tracing::warn!("{}: {}", info.id, msg);
@@ -568,6 +707,23 @@ impl TunerManager {
     }
 }
 
+/// PIDs the tuner has to deliver: every client's PIDs plus the SI tables (PAT, NIT, SDT,
+/// EIT, TDT) and all PMTs. `None` when a client needs the whole multiplex.
+fn wanted_pids(a: &Active, pmts: &[u16]) -> Option<Vec<u16>> {
+    let w = a.wanted.lock().unwrap();
+    let mut set: std::collections::BTreeSet<u16> =
+        [0x00, 0x10, 0x11, 0x12, 0x14].into_iter().collect();
+    // a client that has not declared its PIDs (scan, recording of the whole mux…)
+    if a.subs.lock().unwrap().keys().any(|id| !w.contains_key(id)) {
+        return None;
+    }
+    for pids in w.values() {
+        set.extend(pids.as_ref()?.iter().copied());
+    }
+    set.extend(pmts.iter().copied());
+    Some(set.into_iter().collect())
+}
+
 fn reader_thread(
     info: &AdapterInfo,
     a: &Arc<Active>,
@@ -575,6 +731,7 @@ fn reader_thread(
     epg_tx: mpsc::UnboundedSender<(i64, Vec<EpgItem>)>,
     pmt_tx: Option<PmtSender>,
     collect_eit: bool,
+    pid_filter: &AtomicBool,
 ) -> Result<()> {
     let mut src = dvb::open(info)?;
     tracing::info!("{}: tuning {}", info.id, a.params.describe());
@@ -582,8 +739,14 @@ fn reader_thread(
         *a.signal.lock().unwrap() = src.status();
         bail!("no lock on {}", a.params.describe());
     }
-    *a.signal.lock().unwrap() = src.status();
+    let mut prev_sig = src.status();
+    *a.signal.lock().unwrap() = prev_sig.clone();
+    *a.tuned.lock().unwrap() = src.tuned_info();
     let _ = state.send(TuneState::Locked);
+    let mut ts = TsCheck::new();
+    // PID filtering state: (subscription version, PMT PIDs known, filter on/off)
+    let mut applied: Option<(u64, Vec<u16>, bool)> = None;
+    let mut last_check = Instant::now() - Duration::from_secs(1);
     let mut buf = vec![0u8; 188 * 348];
     let mut si = SiCollector::new(collect_eit);
     let mut aligner = Aligner::new();
@@ -594,8 +757,26 @@ fn reader_thread(
         let n = src.read(&mut buf)?;
         if n > 0 {
             bytes += n as u64;
-            aligner.push(&buf[..n], |p| si.push(p));
+            aligner.push(&buf[..n], |p| {
+                ts.push(p);
+                si.push(p)
+            });
             let _ = a.tx.send(Bytes::copy_from_slice(&buf[..n]));
+        }
+
+        // re-evaluate the PID list when clients change (cheap check, at most 10x a second)
+        if last_check.elapsed() >= Duration::from_millis(100) {
+            last_check = Instant::now();
+            let ver = a.wanted_ver.load(Ordering::Relaxed);
+            let on = pid_filter.load(Ordering::Relaxed);
+            let mut pmts = si.pmt_pid_list();
+            pmts.sort_unstable();
+            if applied.as_ref() != Some(&(ver, pmts.clone(), on)) {
+                let list = if on { wanted_pids(a, &pmts) } else { None };
+                let ok = src.set_pids(list.as_deref());
+                a.filtered.store(ok && list.is_some(), Ordering::Relaxed);
+                applied = Some((ver, pmts, on));
+            }
         }
 
         let el = last_stat.elapsed();
@@ -606,7 +787,21 @@ fn reader_thread(
             );
             bytes = 0;
             last_stat = Instant::now();
-            *a.signal.lock().unwrap() = src.status();
+            let mut sig = src.status();
+            sig.ber = match (
+                prev_sig.post_bit_errors,
+                sig.post_bit_errors,
+                prev_sig.post_bit_total,
+                sig.post_bit_total,
+            ) {
+                (Some(e0), Some(e1), Some(t0), Some(t1)) if t1 > t0 && e1 >= e0 => {
+                    Some((e1 - e0) as f64 / (t1 - t0) as f64)
+                }
+                _ => prev_sig.ber,
+            };
+            *a.signal.lock().unwrap() = sig.clone();
+            prev_sig = sig;
+            *a.ts.lock().unwrap() = ts.st.clone();
             let items = si.take_epg();
             if !items.is_empty() {
                 let _ = epg_tx.send((a.mux_id, items));
@@ -633,4 +828,41 @@ fn reader_thread(
     }
     tracing::debug!("{}: reader thread finished", info.id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkt(pid: u16, cc: u8, afc: u8) -> [u8; 188] {
+        let mut p = [0xFFu8; 188];
+        p[0] = 0x47;
+        p[1] = (pid >> 8) as u8 & 0x1F;
+        p[2] = pid as u8;
+        p[3] = (afc << 4) | (cc & 0x0F);
+        p
+    }
+
+    #[test]
+    fn ts_check_counts_continuity_errors() {
+        let mut t = TsCheck::new();
+        for cc in 0..20u8 {
+            t.push(&pkt(0x100, cc, 1));
+        }
+        assert_eq!(t.st.cc_errors, 0);
+        t.push(&pkt(0x100, 3, 1)); // last was 19 & 15 = 3 → duplicate, allowed
+        t.push(&pkt(0x100, 7, 1)); // jump
+        assert_eq!(t.st.cc_errors, 1);
+        t.push(&pkt(0x100, 7, 2)); // adaptation only: counter does not advance
+        t.push(&pkt(0x100, 8, 1));
+        assert_eq!(t.st.cc_errors, 1);
+        t.push(&pkt(0x1FFF, 0, 1));
+        let mut bad = pkt(0x101, 0, 1);
+        bad[1] |= 0x80;
+        t.push(&bad);
+        assert_eq!(t.st.null_packets, 1);
+        assert_eq!(t.st.tei_errors, 1);
+        assert_eq!(t.st.pids, 1);
+        assert_eq!(t.st.packets, 26);
+    }
 }

@@ -42,6 +42,9 @@ pub struct Settings {
     pub hls_idle_seconds: u32,
     /// How many seconds a tuner stays tuned after the last client leaves.
     pub tuner_linger_seconds: u32,
+    /// Let the kernel pass only the PIDs that clients need instead of the whole
+    /// multiplex (much less CPU). Off = always read the whole multiplex.
+    pub tuner_pid_filter: bool,
     /// Default M3U format: "hls" or "ts".
     pub m3u_format: String,
 
@@ -110,6 +113,7 @@ impl Default for Settings {
             hls_window: 8,
             hls_idle_seconds: 30,
             tuner_linger_seconds: 8,
+            tuner_pid_filter: true,
             m3u_format: "ts".into(),
             ffmpeg_path: "ffmpeg".into(),
             ffmpeg_h264_args: "-vf yadif=0:-1:1,scale=-2:720 -c:v libx264 -preset veryfast -tune zerolatency -crf 23 -g 50 -bf 0 -pix_fmt yuv420p".into(),

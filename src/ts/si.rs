@@ -57,6 +57,11 @@ impl SiCollector {
             || self.pmt_pids.contains_key(&pid)
     }
 
+    /// PMT PIDs announced in the PAT.
+    pub fn pmt_pid_list(&self) -> Vec<u16> {
+        self.pmt_pids.keys().copied().collect()
+    }
+
     pub fn push(&mut self, pkt: &[u8]) {
         let pid = packet::pid(pkt);
         if !self.wants(pid) {

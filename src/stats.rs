@@ -30,9 +30,12 @@ pub struct Sample {
     pub out_bps: f64,
     /// Bytes/s written by recordings.
     pub rec_bps: f64,
-    /// Network interfaces (without lo), bytes/s.
-    pub net_rx: Option<f64>,
-    pub net_tx: Option<f64>,
+    /// Bytes/s sent per protocol (only this application's traffic).
+    pub out_ts_bps: f64,
+    pub out_hls_bps: f64,
+    pub out_htsp_bps: f64,
+    /// Bytes/s received from all tuned multiplexes.
+    pub tuner_in_bps: f64,
     pub clients: usize,
     pub hls_sessions: usize,
     pub tuners_active: usize,
@@ -47,6 +50,11 @@ pub struct TunerSample {
     pub snr: Option<f64>,
     /// Uncorrected blocks since the previous sample.
     pub unc: Option<u64>,
+    /// Bit error rate (after inner FEC), when the driver reports it.
+    pub ber: Option<f64>,
+    /// Continuity errors / transport-error packets since the previous sample.
+    pub cc: u64,
+    pub tei: u64,
     pub clients: usize,
     pub locked: bool,
 }
@@ -108,7 +116,6 @@ impl Stats {
 /// System metrics through the `sysinfo` crate (portable, no hand-parsed /proc files).
 struct SysProbe {
     sys: sysinfo::System,
-    nets: sysinfo::Networks,
     comps: sysinfo::Components,
     pid: Option<sysinfo::Pid>,
 }
@@ -117,7 +124,6 @@ impl SysProbe {
     fn new() -> Self {
         let mut p = SysProbe {
             sys: sysinfo::System::new(),
-            nets: sysinfo::Networks::new_with_refreshed_list(),
             comps: sysinfo::Components::new_with_refreshed_list(),
             pid: sysinfo::get_current_pid().ok(),
         };
@@ -137,7 +143,6 @@ impl SysProbe {
                 ProcessRefreshKind::nothing().with_cpu().with_memory(),
             );
         }
-        self.nets.refresh(true);
         self.comps.refresh(false);
     }
 
@@ -176,16 +181,6 @@ impl SysProbe {
                 Some(best.map_or(c, |b| b.max(c)))
             })
     }
-
-    /// Bytes (rx, tx) of all interfaces except loopback since the previous refresh.
-    fn net_delta(&self) -> (u64, u64) {
-        self.nets
-            .iter()
-            .filter(|(name, _)| name.as_str() != "lo")
-            .fold((0, 0), |(r, t), (_, d)| {
-                (r + d.received(), t + d.transmitted())
-            })
-    }
 }
 
 /// 1-minute load average (None where the OS has none).
@@ -198,7 +193,10 @@ pub fn load_average() -> Option<[f64; 3]> {
 pub async fn sampler_task(state: State) {
     let mut probe = SysProbe::new();
     let (mut prev_out, mut prev_rec) = state.clients.totals();
+    let mut prev_proto = state.clients.by_protocol();
     let mut prev_unc: HashMap<String, u64> = HashMap::new();
+    let mut prev_err: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut proto_win: [VecDeque<f64>; 3] = Default::default();
     let mut prev_t = std::time::Instant::now();
     // HLS clients fetch whole segments, so raw per-interval throughput is spiky: average 3 intervals
     let mut out_win: VecDeque<f64> = VecDeque::new();
@@ -216,8 +214,20 @@ pub async fn sampler_task(state: State) {
         prev_t = std::time::Instant::now();
 
         probe.refresh();
-        let (rx, tx) = probe.net_delta();
-        let (net_rx, net_tx) = (Some(rx as f64 / dt), Some(tx as f64 / dt));
+        let proto = state.clients.by_protocol();
+        let out_ts_bps = smooth(
+            &mut proto_win[0],
+            proto.0.saturating_sub(prev_proto.0) as f64 / dt,
+        );
+        let out_hls_bps = smooth(
+            &mut proto_win[1],
+            proto.1.saturating_sub(prev_proto.1) as f64 / dt,
+        );
+        let out_htsp_bps = smooth(
+            &mut proto_win[2],
+            proto.2.saturating_sub(prev_proto.2) as f64 / dt,
+        );
+        prev_proto = proto;
         let (out, rec) = state.clients.totals();
         let out_bps = smooth(&mut out_win, out.saturating_sub(prev_out) as f64 / dt);
         let rec_bps = smooth(&mut rec_win, rec.saturating_sub(prev_rec) as f64 / dt);
@@ -240,9 +250,23 @@ pub async fn sampler_task(state: State) {
                         prev_unc.insert(s.id.clone(), u);
                         d
                     });
+                    let (cc, tei) = {
+                        let p = prev_err
+                            .get(&s.id)
+                            .copied()
+                            .unwrap_or((a.ts.cc_errors, a.ts.tei_errors));
+                        prev_err.insert(s.id.clone(), (a.ts.cc_errors, a.ts.tei_errors));
+                        (
+                            a.ts.cc_errors.saturating_sub(p.0),
+                            a.ts.tei_errors.saturating_sub(p.1),
+                        )
+                    };
                     TunerSample {
                         t,
                         bitrate: a.bitrate_bps,
+                        ber: a.signal.ber,
+                        cc,
+                        tei,
                         strength: a.signal.strength_pct,
                         strength_dbm: a.signal.strength_dbm,
                         snr: a.signal.snr_db,
@@ -253,6 +277,7 @@ pub async fn sampler_task(state: State) {
                 }
                 None => {
                     prev_unc.remove(&s.id);
+                    prev_err.remove(&s.id);
                     TunerSample {
                         t,
                         ..Default::default()
@@ -271,8 +296,14 @@ pub async fn sampler_task(state: State) {
             load1: load_average().map(|l| l[0]),
             out_bps,
             rec_bps,
-            net_rx,
-            net_tx,
+            out_ts_bps,
+            out_hls_bps,
+            out_htsp_bps,
+            tuner_in_bps: tuner_status
+                .iter()
+                .filter_map(|s| s.active.as_ref())
+                .map(|a| a.bitrate_bps as f64 / 8.0)
+                .sum(),
             clients: state
                 .clients
                 .list()

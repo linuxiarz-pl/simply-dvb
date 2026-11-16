@@ -1,9 +1,11 @@
+mod cli;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use simply_dvb::app::{AppState, Options};
 use simply_dvb::db::Db;
 use simply_dvb::{auth, dvb, epg, recorder, web};
-use std::io::{BufRead, Write};
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,11 +62,42 @@ enum Cmd {
         #[arg(long, env = "SIMPLY_DVB_HTSP_LISTEN", default_value = "0.0.0.0:9982")]
         htsp_listen: String,
     },
-    /// Manage panel users
+    /// Panel users: list, add, passwd, reset-admin (forgotten password), role, logout, delete
     User {
         #[command(subcommand)]
-        cmd: UserCmd,
+        cmd: cli::UserCmd,
     },
+    /// Access tokens for TV apps and players: list, add, enable, disable, delete
+    Token {
+        #[command(subcommand)]
+        cmd: cli::TokenCmd,
+    },
+    /// Who may reach the panel and streams (incl. reset-panel when locked out)
+    Access {
+        #[command(subcommand)]
+        cmd: cli::AccessCmd,
+    },
+    /// Show or change settings
+    Settings {
+        #[command(subcommand)]
+        cmd: cli::SettingsCmd,
+    },
+    /// Channels: list, m3u, enable, disable
+    Channels {
+        #[command(subcommand)]
+        cmd: cli::ChannelCmd,
+    },
+    /// Database: check, vacuum, backup, restore
+    Db {
+        #[command(subcommand)]
+        cmd: cli::DbCmd,
+    },
+    /// Overview: version, server state, counts, next recording, adapters
+    Status,
+    /// Health check: data directory, database, adapters and permissions, disk, ffmpeg
+    Doctor,
+    /// Shell completion script, e.g. `simply-dvb completions bash > /etc/bash_completion.d/simply-dvb`
+    Completions { shell: clap_complete::Shell },
     /// List detected DVB adapters
     Adapters,
     /// Quick tuner test: tune a frequency and list its services
@@ -98,34 +131,18 @@ enum Cmd {
     },
 }
 
-#[derive(Subcommand)]
-enum UserCmd {
-    /// Adds a user (password read from standard input)
-    Add {
-        name: String,
-        #[arg(long, default_value = "admin")]
-        role: String,
-    },
-    /// Changes a user's password (password read from standard input)
-    Passwd { name: String },
-    /// List users
-    List,
-}
-
-fn read_password() -> Result<String> {
-    eprint!("Password: ");
-    std::io::stderr().flush().ok();
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    let pw = line.trim_end_matches(['\r', '\n']).to_string();
-    if pw.chars().count() < 8 {
-        bail!("password must be at least 8 characters");
-    }
-    Ok(pw)
-}
-
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
@@ -195,32 +212,42 @@ async fn main() -> Result<()> {
             opts.htsp_port = htsp.map(|a| a.port());
             serve(opts, listen, stream, htsp).await
         }
-        Cmd::User { cmd } => {
-            let db = open_db(&opts).await?;
-            match cmd {
-                UserCmd::Add { name, role } => {
-                    if role != "admin" && role != "viewer" {
-                        bail!("role: admin or viewer");
-                    }
-                    let pw = read_password()?;
-                    db.create_user(&name, &auth::hash_password(&pw)?, &role)
-                        .await?;
-                    println!("User {name} added ({role})");
-                }
-                UserCmd::Passwd { name } => {
-                    let u = db.user_by_name(&name).await?.context("no such user")?;
-                    let pw = read_password()?;
-                    db.update_user(u.id, Some(&auth::hash_password(&pw)?), None)
-                        .await?;
-                    println!("Password changed for user {name}");
-                }
-                UserCmd::List => {
-                    for u in db.users().await? {
-                        println!("{}\t{}", u.username, u.role);
-                    }
-                }
-            }
+        Cmd::Db {
+            cmd: cli::DbCmd::Restore { file },
+        } => cli::restore(&opts, &file),
+        Cmd::Completions { shell } => {
+            use clap::CommandFactory;
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "simply-dvb",
+                &mut std::io::stdout(),
+            );
             Ok(())
+        }
+        cmd @ (Cmd::User { .. }
+        | Cmd::Token { .. }
+        | Cmd::Access { .. }
+        | Cmd::Settings { .. }
+        | Cmd::Channels { .. }
+        | Cmd::Db { .. }
+        | Cmd::Status
+        | Cmd::Doctor) => {
+            let db = open_db(&opts).await?;
+            let r = match cmd {
+                Cmd::User { cmd } => cli::user(&db, cmd).await,
+                Cmd::Token { cmd } => cli::token(&db, cmd).await,
+                Cmd::Access { cmd } => cli::access(&db, cmd).await,
+                Cmd::Settings { cmd } => cli::settings(&db, cmd).await,
+                Cmd::Channels { cmd } => cli::channel(&db, cmd).await,
+                Cmd::Db { cmd } => cli::database(&db, &opts, cmd).await,
+                Cmd::Status => cli::status(&db, &opts).await,
+                Cmd::Doctor => cli::doctor(&db, &opts).await,
+                _ => unreachable!(),
+            };
+            db.close().await;
+            cli::fix_db_ownership(&opts);
+            r
         }
         Cmd::Adapters => {
             let list = dvb::discover(&opts.dev_root);
@@ -467,6 +494,28 @@ async fn serve(
     tokio::spawn(simply_dvb::stats::sampler_task(state.clone()));
     tokio::spawn(simply_dvb::scanjob::idle_scan_task(state.clone()));
     tokio::spawn(simply_dvb::acl::resolver_task(state.clone()));
+    {
+        // watch history writer (+ keeps one year)
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<simply_dvb::db::WatchRecord>();
+        state.clients.set_history(tx);
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut pruned = std::time::Instant::now() - Duration::from_secs(86_400);
+            while let Some(w) = rx.recv().await {
+                if let Err(e) = st.db.add_watch(&w).await {
+                    tracing::warn!("watch history: {e:#}");
+                }
+                if pruned.elapsed() > Duration::from_secs(86_400) {
+                    pruned = std::time::Instant::now();
+                    let _ = st
+                        .db
+                        .prune_watch_history(simply_dvb::db::now() - 366 * 86_400)
+                        .await;
+                }
+            }
+        });
+    }
+    tokio::spawn(state.clone().settings_watch());
     {
         let st = state.clone();
         tokio::spawn(async move {

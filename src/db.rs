@@ -181,6 +181,33 @@ pub struct AccessToken {
     pub last_used: Option<i64>,
 }
 
+/// A panel session (signed-in browser).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SessionInfo {
+    pub token_hash: String,
+    pub user_id: i64,
+    pub username: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_seen: i64,
+    pub ip: String,
+    pub user_agent: String,
+}
+
+/// A finished viewing session.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WatchRecord {
+    pub channel_id: Option<i64>,
+    pub channel_name: String,
+    pub kind: String,
+    pub who: String,
+    pub ip: String,
+    pub device: String,
+    pub started: i64,
+    pub ended: i64,
+    pub bytes: i64,
+}
+
 /// New EPG event to store.
 #[derive(Debug, Clone)]
 pub struct NewEpg {
@@ -222,6 +249,65 @@ impl Db {
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Db { pool })
+    }
+
+    // ------------------------------------------------------------ maintenance (CLI)
+
+    /// Closes the pool (checkpoints the WAL).
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// Consistent copy of the database (safe while the server is running).
+    pub async fn backup_to(&self, path: &std::path::Path) -> Result<()> {
+        sqlx::query("VACUUM INTO ?")
+            .bind(path.to_string_lossy().to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// `PRAGMA integrity_check` – "ok" or the list of problems.
+    pub async fn integrity_check(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn vacuum(&self) -> Result<()> {
+        sqlx::query("VACUUM").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Signs a user out everywhere.
+    pub async fn delete_user_sessions(&self, user_id: i64) -> Result<u64> {
+        Ok(sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
+    }
+
+    /// Row counts of the main tables (for `simply-dvb status`).
+    pub async fn table_counts(&self) -> Result<Vec<(&'static str, i64)>> {
+        let mut out = Vec::new();
+        for t in [
+            "muxes",
+            "services",
+            "channels",
+            "epg_events",
+            "recordings",
+            "autorec",
+            "users",
+            "access_tokens",
+        ] {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {t}"))
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(-1);
+            out.push((t, n));
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------ settings
@@ -323,14 +409,17 @@ impl Db {
         user_id: i64,
         ttl: i64,
         ip: &str,
+        user_agent: &str,
     ) -> Result<()> {
         let n = now();
-        sqlx::query("INSERT INTO sessions(token_hash, user_id, created_at, expires_at, ip) VALUES(?, ?, ?, ?, ?)")
+        sqlx::query("INSERT INTO sessions(token_hash, user_id, created_at, expires_at, ip, user_agent, last_seen) VALUES(?, ?, ?, ?, ?, ?, ?)")
             .bind(token_hash)
             .bind(user_id)
             .bind(n)
             .bind(n + ttl)
             .bind(ip)
+            .bind(user_agent.chars().take(300).collect::<String>())
+            .bind(n)
             .execute(&self.pool)
             .await?;
         sqlx::query("DELETE FROM sessions WHERE expires_at < ?")
@@ -341,13 +430,116 @@ impl Db {
     }
 
     pub async fn session_user(&self, token_hash: &str) -> Result<Option<User>> {
-        Ok(sqlx::query_as(
+        let n = now();
+        let u: Option<User> = sqlx::query_as(
             "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
         )
         .bind(token_hash)
-        .bind(now())
+        .bind(n)
         .fetch_optional(&self.pool)
+        .await?;
+        if u.is_some() {
+            // "last active" for the device list – at most one write a minute per session
+            sqlx::query("UPDATE sessions SET last_seen = ? WHERE token_hash = ? AND last_seen < ?")
+                .bind(n)
+                .bind(token_hash)
+                .bind(n - 60)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(u)
+    }
+
+    /// Panel sessions (of one user, or of everybody).
+    pub async fn sessions(&self, user_id: Option<i64>) -> Result<Vec<SessionInfo>> {
+        Ok(sqlx::query_as(
+            "SELECT s.token_hash, s.user_id, u.username, s.created_at, s.expires_at, s.last_seen, s.ip, s.user_agent
+             FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.expires_at > ? AND (? IS NULL OR s.user_id = ?)
+             ORDER BY s.last_seen DESC",
+        )
+        .bind(now())
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Ends sessions whose hash starts with `prefix` (optionally only one user's).
+    pub async fn delete_session_prefix(&self, prefix: &str, user_id: Option<i64>) -> Result<u64> {
+        if prefix.len() < 12 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(0);
+        }
+        Ok(sqlx::query(
+            "DELETE FROM sessions WHERE substr(token_hash, 1, ?) = ? AND (? IS NULL OR user_id = ?)",
+        )
+        .bind(prefix.len() as i64)
+        .bind(prefix)
+        .bind(user_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    /// Ends all sessions of a user except the given one.
+    pub async fn delete_other_sessions(&self, user_id: i64, keep_hash: &str) -> Result<u64> {
+        Ok(
+            sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?")
+                .bind(user_id)
+                .bind(keep_hash)
+                .execute(&self.pool)
+                .await?
+                .rows_affected(),
+        )
+    }
+
+    // ------------------------------------------------------------ watch history
+
+    pub async fn add_watch(&self, w: &WatchRecord) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO watch_history(channel_id, channel_name, kind, who, ip, device, started, ended, bytes)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(w.channel_id)
+        .bind(&w.channel_name)
+        .bind(&w.kind)
+        .bind(&w.who)
+        .bind(&w.ip)
+        .bind(&w.device)
+        .bind(w.started)
+        .bind(w.ended)
+        .bind(w.bytes)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Viewing sessions that overlap [from, to).
+    pub async fn watch_history(&self, from: i64, to: i64) -> Result<Vec<WatchRecord>> {
+        Ok(sqlx::query_as(
+            "SELECT channel_id, channel_name, kind, who, ip, device, started, ended, bytes
+             FROM watch_history WHERE ended > ? AND started < ? ORDER BY started",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn prune_watch_history(&self, before: i64) -> Result<u64> {
+        Ok(sqlx::query("DELETE FROM watch_history WHERE ended < ?")
+            .bind(before)
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
+    }
+
+    pub async fn clear_watch_history(&self) -> Result<u64> {
+        Ok(sqlx::query("DELETE FROM watch_history")
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
     }
 
     pub async fn delete_session(&self, token_hash: &str) -> Result<()> {

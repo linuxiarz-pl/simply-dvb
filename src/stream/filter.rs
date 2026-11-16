@@ -84,6 +84,18 @@ impl ServiceFilter {
         self.pmt_out.psi(&pmt, out);
     }
 
+    /// PIDs this service needs from the tuner (PAT, PMT, PCR and its elementary
+    /// streams); `None` while the PMT PID is unknown (= whole multiplex).
+    pub fn wanted_pids(&self) -> Option<Vec<u16>> {
+        let pmt = self.pmt_pid?;
+        let mut v: Vec<u16> = self.pids.iter().copied().collect();
+        v.push(0);
+        v.push(pmt);
+        v.sort_unstable();
+        v.dedup();
+        Some(v)
+    }
+
     /// Processes a source packet; packets belonging to the service go to `out`.
     pub fn push(&mut self, pkt: &[u8], out: &mut Vec<u8>) {
         let pid = packet::pid(pkt);
@@ -177,6 +189,10 @@ mod tests {
         }
         assert!(f.ready());
         assert_eq!(f.primary().unwrap().0, b.video_pid);
+        let mut want = vec![0, b.pmt_pid, b.video_pid, b.audio_pid];
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(f.wanted_pids(), Some(want));
         let mut si = SiCollector::new(false);
         let mut pids = HashSet::new();
         for p in out.chunks(188) {

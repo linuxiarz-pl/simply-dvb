@@ -1,6 +1,6 @@
 [package]
 name = "simply-dvb"
-version = "0.1.5"
+version = "0.1.10"
 edition = "2021"
 rust-version = "1.85"
 description = "simply-dvb - lightweight DVB-T/T2/C server: scanning, HLS, M3U, EPG/XMLTV, recording and a web panel"
@@ -48,7 +48,8 @@ tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
 unicode-normalization = "0.1"
-sysinfo = { version = "0.36.1", default-features = false, features = ["system", "network", "component"] }
+sysinfo = { version = "0.36.1", default-features = false, features = ["system", "component"] }
+clap_complete = "4.6.11"
 
 [build-dependencies]
 serde_json = "1.0"

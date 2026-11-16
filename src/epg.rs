@@ -108,7 +108,11 @@ pub async fn grabber_task(state: State) {
                 break;
             }
             state.epg_status.lock().unwrap().grabbing_mux = Some(mux.id);
-            match state.tuners.subscribe(&mux, Priority::Background).await {
+            match state
+                .tuners
+                .subscribe_pids(&mux, Priority::Background, Some(vec![]))
+                .await
+            {
                 Ok(mut sub) => {
                     tracing::info!("EPG: grabbing from {}", mux.params().describe());
                     let until = Instant::now() + Duration::from_secs(s.epg_grab_seconds as u64);

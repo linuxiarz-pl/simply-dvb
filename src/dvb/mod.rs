@@ -94,6 +94,65 @@ pub struct SignalStatus {
     pub snr_pct: Option<f64>,
     /// Uncorrected block counter.
     pub uncorrected: Option<u64>,
+    /// Viterbi/inner FEC is stable (FE_HAS_VITERBI).
+    pub has_viterbi: bool,
+    /// Sync bytes found (FE_HAS_SYNC).
+    pub has_sync: bool,
+    /// Bit errors after the inner FEC and the number of bits counted (cumulative).
+    pub post_bit_errors: Option<u64>,
+    pub post_bit_total: Option<u64>,
+    /// Total blocks counted (pairs with `uncorrected`).
+    pub block_total: Option<u64>,
+    /// Bit error rate over the last measuring interval (computed from the counters).
+    pub ber: Option<f64>,
+}
+
+/// Transmission parameters reported by the demodulator after lock (None = not reported).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct TunedInfo {
+    pub modulation: Option<String>,
+    pub code_rate: Option<String>,
+    pub guard_interval: Option<String>,
+    pub transmission_mode: Option<String>,
+}
+
+/// Hardware details of a DVB adapter (bus, driver, product, frequency range).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DeviceDetails {
+    /// usb, pci, platform…
+    pub bus: Option<String>,
+    /// Kernel bridge driver, e.g. dvb_usb_dvbsky, cx23885, smipcie.
+    pub driver: Option<String>,
+    pub vendor: Option<String>,
+    pub product: Option<String>,
+    /// vendor:product ids, e.g. 0572:c68a
+    pub ids: Option<String>,
+    /// USB link speed (Mbit/s)
+    pub usb_speed: Option<String>,
+    pub freq_min_mhz: Option<f64>,
+    pub freq_max_mhz: Option<f64>,
+    pub caps: Vec<String>,
+}
+
+/// Hardware details (cached – they do not change while the adapter exists).
+pub fn device_details(info: &AdapterInfo) -> DeviceDetails {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, DeviceDetails>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(d) = cache.lock().unwrap().get(&info.path) {
+        return d.clone();
+    }
+    let d = match info.kind.as_str() {
+        "linux" => linux::details(&info.path),
+        _ => DeviceDetails {
+            bus: Some("virtual".into()),
+            driver: Some("simply-dvb (.ts files)".into()),
+            ..Default::default()
+        },
+    };
+    cache.lock().unwrap().insert(info.path.clone(), d.clone());
+    d
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -113,6 +172,15 @@ pub trait Source: Send {
     /// Reads TS data (blocking with a short timeout). 0 = no data.
     fn read(&mut self, buf: &mut [u8]) -> anyhow::Result<usize>;
     fn status(&mut self) -> SignalStatus;
+    /// Parameters the demodulator found (modulation, FEC…), if it reports them.
+    fn tuned_info(&mut self) -> Option<TunedInfo> {
+        None
+    }
+    /// Limits the data read from the tuner to these PIDs (`None` = the whole multiplex).
+    /// Returns false when the source cannot filter (it then keeps delivering everything).
+    fn set_pids(&mut self, _pids: Option<&[u16]>) -> bool {
+        false
+    }
 }
 
 /// Opens the source for the given adapter.

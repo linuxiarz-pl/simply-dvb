@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 pub const PROFILES: &[(&str, &str)] = &[
     ("pass", "Original (no transcoding)"),
-    ("aac", "Video unchanged, audio → AAC (browsers)"),
+    ("aac", "Video unchanged, audio converted to AAC (browsers)"),
     ("h264", "Full transcoding to H.264 720p + AAC"),
 ];
 
@@ -73,6 +73,22 @@ pub async fn resolve(state: &State, channel_id: i64) -> Result<ChannelSource> {
         service,
         mux,
     })
+}
+
+/// Tells the tuner which PIDs this client needs whenever the service's PMT changes.
+#[derive(Default)]
+struct PidFollower {
+    last: Option<Vec<u16>>,
+}
+
+impl PidFollower {
+    fn check(&mut self, filter: &ServiceFilter, sub: &crate::tuner::Subscription) {
+        let want = filter.wanted_pids();
+        if want != self.last {
+            sub.want_pids(want.clone());
+            self.last = want;
+        }
+    }
 }
 
 /// Saves the stream list of the played service once its PMT is seen, so the channel
@@ -241,11 +257,15 @@ pub async fn open_service(
         }
     }
     let source = resolve(state, channel_id).await?;
-    let mut sub = state.tuners.subscribe(&source.mux, prio).await?;
+    let pmt_pid = source.service.pmt_pid as u16;
+    // PAT + PMT until the PMT names the elementary streams (see `follow_pids`)
+    let mut sub = state
+        .tuners
+        .subscribe_pids(&source.mux, prio, Some(vec![0, pmt_pid]))
+        .await?;
     let adapter = sub.adapter.clone();
     let (tx, rx) = mpsc::channel::<Bytes>(512);
     let sid = source.service.sid as u16;
-    let pmt_pid = source.service.pmt_pid as u16;
     let error = Arc::new(Mutex::new(String::new()));
     let learn = PmtLearner::new(state, source.service.id, &source.service.streams);
 
@@ -255,9 +275,11 @@ pub async fn open_service(
             let mut aligner = Aligner::new();
             let mut out = Vec::with_capacity(188 * 400);
             let mut learn = learn;
+            let mut follow = PidFollower::default();
             while let Some(chunk) = sub.recv().await {
                 aligner.push(&chunk, |p| filter.push(p, &mut out));
                 learn.check(&filter);
+                follow.check(&filter, &sub);
                 if !out.is_empty() {
                     let b = Bytes::from(std::mem::replace(&mut out, Vec::with_capacity(188 * 400)));
                     if tx.send(b).await.is_err() {
@@ -297,9 +319,11 @@ pub async fn open_service(
         let mut aligner = Aligner::new();
         let mut out = Vec::with_capacity(188 * 400);
         let mut learn = learn;
+        let mut follow = PidFollower::default();
         while let Some(chunk) = sub.recv().await {
             aligner.push(&chunk, |p| filter.push(p, &mut out));
             learn.check(&filter);
+            follow.check(&filter, &sub);
             if !out.is_empty() {
                 if stdin.write_all(&out).await.is_err() {
                     break;

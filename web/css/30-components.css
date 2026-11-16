@@ -90,3 +90,17 @@ label.check { flex-direction: row; align-items: center; gap: 8px; font: 12px var
 .toast.err { background: #ffd2bd; color: #42241b; border-color: #ff9f7a; }
 @keyframes slide { from { transform: translateY(10px); opacity: 0; } }
 
+
+/* line icons (inline SVG, same style as the side menu) */
+.i { width: 1.1em; height: 1.1em; flex: 0 0 auto; vertical-align: -.2em; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.i .f { fill: currentColor; stroke: none; }
+.i:not(:last-child) { margin-right: .45em; }
+.i:last-child:not(:first-child) { margin-left: .45em; }
+.pill .i { width: 1em; height: 1em; }
+.osd .i { width: 1.3em; height: 1.3em; }
+td.drag .i { width: 14px; height: 14px; margin: 0; color: var(--subtle); }
+
+/* simple alert box (e.g. sign-in errors) */
+.alert { padding: 9px 12px; border: 1px solid var(--line); border-left-width: 3px; border-radius: 3px; font-size: 12px; line-height: 1.45; background: var(--panel2); color: var(--text); }
+.alert.err { border-color: var(--red); background: color-mix(in srgb, var(--red) 12%, var(--panel)); }
+label.btn { display: inline-flex; flex-direction: row; align-items: center; gap: 0; }

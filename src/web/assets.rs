@@ -13,6 +13,29 @@ const INDEX: &str = include_str!("../../web/index.html");
 const CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/app.css"));
 const JS: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
 const FAVICON: &str = include_str!("../../web/favicon.svg");
+const ICON_192: &[u8] = include_bytes!("../../web/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../../web/icon-512.png");
+
+/// Service worker: makes the panel installable as an app (PWA). It only answers page
+/// navigations when the server is unreachable – streams, API calls and assets always go
+/// straight to the network.
+const SERVICE_WORKER: &str = r#"self.addEventListener('install', function (e) { self.skipWaiting(); });
+self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', function (e) {
+  if (e.request.mode !== 'navigate') return;
+  e.respondWith(fetch(e.request).catch(function () {
+    return new Response('<!doctype html><meta name=viewport content="width=device-width"><body style="background:#131615;color:#ddd;font:15px sans-serif;padding:24px"><h2>simply-dvb</h2><p>The server is not reachable. Check the connection and try again.</p>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  }));
+});
+self.addEventListener('notificationclick', function (e) {
+  e.notification.close();
+  var url = (e.notification.data && e.notification.data.url) || '/';
+  e.waitUntil(self.clients.matchAll({ type: 'window' }).then(function (list) {
+    for (var i = 0; i < list.length; i++) { if ('focus' in list[i]) { list[i].navigate(url); return list[i].focus(); } }
+    return self.clients.openWindow(url);
+  }));
+});
+"#;
 
 fn head_assets() -> String {
     format!(
@@ -36,6 +59,22 @@ pub fn stream_routes() -> Router<State> {
 pub fn routes() -> Router<State> {
     Router::new()
         .route("/", get(index))
+        .route("/manifest.webmanifest", get(manifest))
+        .route(
+            "/sw.js",
+            get(|| async {
+                (
+                    [
+                        (
+                            header::CONTENT_TYPE,
+                            "application/javascript; charset=utf-8",
+                        ),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    SERVICE_WORKER,
+                )
+            }),
+        )
         .route("/assets/{file}", get(asset))
         .route("/favicon.ico", get(|| async { svg(FAVICON) }))
 }
@@ -47,6 +86,38 @@ fn svg(s: &'static str) -> Response {
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         s,
+    )
+        .into_response()
+}
+
+/// Web app manifest: "Add to home screen" opens the panel full screen like an app.
+async fn manifest(axum::extract::State(state): axum::extract::State<State>) -> Response {
+    let name = state.settings().server_name;
+    let body = serde_json::json!({
+        "name": name,
+        "short_name": name.chars().take(12).collect::<String>(),
+        "description": "DVB-T/T2/C TV server",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#050605",
+        "theme_color": "#050605",
+        "icons": [
+            {"src": "/assets/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/assets/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+        ],
+        "shortcuts": [
+            {"name": "TV", "url": "/#/tv"},
+            {"name": "TV guide", "url": "/#/epg"},
+            {"name": "Recordings", "url": "/#/recordings"}
+        ]
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body.to_string(),
     )
         .into_response()
 }
@@ -76,6 +147,19 @@ async fn asset(Path(file): Path<String>) -> Response {
         ("application/javascript; charset=utf-8", JS)
     } else if file == "favicon.svg" {
         return svg(FAVICON);
+    } else if file == "icon-192.png" || file == "icon-512.png" {
+        return (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            if file == "icon-192.png" {
+                ICON_192
+            } else {
+                ICON_512
+            },
+        )
+            .into_response();
     } else {
         return (StatusCode::NOT_FOUND, "").into_response();
     };

@@ -180,6 +180,30 @@ async fn full_flow() {
     // virtual adapter
     let ad = json_of(&env.lan, Method::GET, "/api/adapters", &c, None).await;
     assert_eq!(ad.as_array().unwrap().len(), 1);
+    assert_eq!(ad[0]["device"]["bus"], "virtual");
+
+    // profile: preferences, signed-in devices, viewing statistics, PWA manifest
+    json_of(
+        &env.lan,
+        Method::PUT,
+        "/api/me/prefs",
+        &c,
+        Some(json!({"sdvb-lang": "pl_PL", "sdvb-fav": "[1,2]"})),
+    )
+    .await;
+    let prefs = json_of(&env.lan, Method::GET, "/api/me/prefs", &c, None).await;
+    assert_eq!(prefs["sdvb-fav"], "[1,2]");
+    let sessions = json_of(&env.lan, Method::GET, "/api/me/sessions", &c, None).await;
+    assert!(sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["current"] == true));
+    let views = json_of(&env.lan, Method::GET, "/api/stats/viewing?days=7", &c, None).await;
+    assert_eq!(views["hours"].as_array().unwrap().len(), 24);
+    let (st, body) = call(&env.lan, Method::GET, "/manifest.webmanifest", "", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("standalone"));
 
     eprintln!("== adapters ok");
     // scanning
