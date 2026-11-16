@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent group simply-dvb >/dev/null; then
+        addgroup --system simply-dvb >/dev/null
+    fi
+    if ! getent passwd simply-dvb >/dev/null; then
+        adduser --system --ingroup simply-dvb --home /var/lib/simply-dvb \
+            --no-create-home --shell /usr/sbin/nologin \
+            --gecos "simply-dvb" simply-dvb >/dev/null
+    fi
+    for g in video render; do
+        if getent group "$g" >/dev/null; then
+            adduser simply-dvb "$g" >/dev/null 2>&1 || true
+        fi
+    done
+    install -d -o simply-dvb -g simply-dvb -m 0750 /var/lib/simply-dvb
+    if [ ! -f /var/lib/simply-dvb/simply-dvb.db ]; then
+        echo "simply-dvb: after the first start the 'admin' account password is in"
+        echo "  /var/lib/simply-dvb/initial-admin-password.txt  (or: journalctl -u simply-dvb)"
+        echo "Panel: http://<server-address>:9980/   Streams (tvheadend-compatible): http://<server-address>:9981/playlist"
+    fi
+fi
+
+#DEBHELPER#
+
+exit 0

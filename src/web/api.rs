@@ -1,0 +1,1625 @@
+//! JSON API of the admin panel.
+
+use super::{ApiError, ApiResult, CurrentUser};
+use crate::app::State;
+use crate::auth::{self, SESSION_COOKIE};
+use crate::db::{now, Channel, Service};
+use crate::dvb::{DeliverySystem, TuneParams};
+use crate::scanjob::{self, ScanRequest};
+use crate::settings::{parse_cidrs, Settings};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Extension, Path, Query, State as AxState};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+
+type Js = Json<Value>;
+
+fn ok() -> ApiResult<Value> {
+    Ok(Json(json!({"ok": true})))
+}
+
+// ------------------------------------------------------------ session
+
+fn user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .chars()
+        .take(160)
+        .collect()
+}
+
+pub async fn info(AxState(state): AxState<State>) -> Js {
+    let s = state.settings();
+    Json(json!({
+        "name": s.server_name,
+        "version": env!("CARGO_PKG_VERSION"),
+        "ffmpeg": state.has_ffmpeg(),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct LoginReq {
+    username: String,
+    password: String,
+}
+
+pub async fn login(
+    AxState(state): AxState<State>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Result<Response, ApiError> {
+    let ip = auth::client_ip(&state, peer, &headers);
+    if !auth::login_allowed(&state, ip) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed attempts, try again in a few minutes".into(),
+        ));
+    }
+    let user = state.db.user_by_name(req.username.trim()).await?;
+    let valid = match &user {
+        Some(u) => auth::verify_password(&req.password, &u.password_hash),
+        None => {
+            // constant response time
+            let _ = auth::verify_password(&req.password, "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$Z2V0IG91dCBvZiBoZXJlIHBsZWFzZSBwbGVhc2U");
+            false
+        }
+    };
+    let Some(user) = user.filter(|_| valid) else {
+        auth::login_failed(&state, ip);
+        tracing::warn!(target: "access", "failed login '{}' from {ip}", req.username);
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid username or password".into(),
+        ));
+    };
+    let token = auth::random_token(32);
+    let ttl = state.settings().session_hours as i64 * 3600;
+    state
+        .db
+        .create_session(&auth::token_hash(&token), user.id, ttl, &ip.to_string())
+        .await?;
+    tracing::info!(target: "access", "signed in {} from {ip} ({})", user.username, user_agent(&headers));
+    let secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        == Some("https")
+        || state.settings().public_url.starts_with("https://");
+    let cookie = format!(
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}{}",
+        if secure { "; Secure" } else { "" }
+    );
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({"ok": true, "user": user})),
+    )
+        .into_response())
+}
+
+pub async fn logout(
+    AxState(state): AxState<State>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(t) = auth::cookie_value(&headers, SESSION_COOKIE) {
+        state.db.delete_session(&auth::token_hash(&t)).await?;
+    }
+    let cookie = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response())
+}
+
+pub async fn me(Extension(CurrentUser(u)): Extension<CurrentUser>) -> Js {
+    Json(json!(u))
+}
+
+#[derive(Deserialize)]
+pub struct PasswordReq {
+    current: String,
+    new: String,
+}
+
+pub async fn change_password(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    Json(r): Json<PasswordReq>,
+) -> ApiResult<Value> {
+    if !auth::verify_password(&r.current, &u.password_hash) {
+        return Err(ApiError::bad("current password is incorrect"));
+    }
+    if r.new.chars().count() < 8 {
+        return Err(ApiError::bad("password must be at least 8 characters"));
+    }
+    state
+        .db
+        .update_user(u.id, Some(&auth::hash_password(&r.new)?), None)
+        .await?;
+    ok()
+}
+
+// ------------------------------------------------------------ status
+
+pub async fn status(AxState(state): AxState<State>) -> ApiResult<Value> {
+    let muxes: HashMap<i64, crate::db::Mux> = state
+        .db
+        .muxes()
+        .await?
+        .into_iter()
+        .map(|m| (m.id, m))
+        .collect();
+    let channels = state.db.channels().await?;
+    let services = state.db.services(None).await?;
+    let tuners: Vec<Value> = state
+        .tuners
+        .status()
+        .into_iter()
+        .map(|t| {
+            let mut v = json!(t);
+            if let Some(a) = &t.active {
+                if let Some(m) = muxes.get(&a.mux_id) {
+                    v["active"]["network_name"] = json!(m.network_name);
+                }
+            }
+            v
+        })
+        .collect();
+    let sessions: Vec<Value> = state
+        .hls
+        .list()
+        .into_iter()
+        .filter(|s| !s.done.load(Ordering::Relaxed))
+        .map(|s| {
+            json!({
+                "channel_id": s.channel_id,
+                "channel": channels.iter().find(|c| c.id == s.channel_id).map(|c| c.name.clone()),
+                "profile": s.profile,
+                "adapter": s.adapter.lock().unwrap().clone(),
+                "uptime_secs": s.started.elapsed().as_secs(),
+                "error": s.error.lock().unwrap().clone(),
+            })
+        })
+        .collect();
+    let recs = state.db.recordings().await?;
+    let sched = recs.iter().filter(|r| r.status == "scheduled").count();
+    let running = recs.iter().filter(|r| r.status == "recording").count();
+    let rec_dir = state.recordings_dir();
+    let disk = disk_free(&rec_dir);
+    let scan = state.scan.progress.lock().unwrap().clone();
+    let epg = state.epg_status.lock().unwrap().clone();
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": state.started.elapsed().as_secs(),
+        "tuners": tuners,
+        "hls_sessions": sessions,
+        "clients": state.clients.list().iter().map(|c| client_json(c)).collect::<Vec<_>>(),
+        "counts": {
+            "muxes": muxes.len(),
+            "services": services.len(),
+            "channels": channels.len(),
+            "channels_enabled": channels.iter().filter(|c| c.enabled).count(),
+            "epg_events": state.db.epg_count().await?,
+            "recordings_scheduled": sched,
+            "recordings_running": running,
+            "recordings_total": recs.len(),
+        },
+        "disk": disk,
+        "scan": { "running": scan.running, "done": scan.done, "total": scan.total },
+        "epg": epg,
+        "ffmpeg": state.ffmpeg.lock().unwrap().clone(),
+        "load": crate::stats::load_average().map(|l| format!("{:.2} {:.2} {:.2}", l[0], l[1], l[2])),
+    })))
+}
+
+fn disk_free(path: &std::path::Path) -> Value {
+    let mut p = path.to_path_buf();
+    while !p.exists() {
+        if !p.pop() {
+            return Value::Null;
+        }
+    }
+    let Ok(c) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) else {
+        return Value::Null;
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Value::Null;
+    }
+    let total = st.f_blocks as u64 * st.f_frsize as u64;
+    let free = st.f_bavail as u64 * st.f_frsize as u64;
+    json!({"path": path.to_string_lossy(), "total": total, "free": free})
+}
+
+/// Client row for the panel: the raw entry plus derived fields (device name, throughput, duration).
+fn client_json(c: &crate::clients::ClientEntry) -> Value {
+    let t = now();
+    let bytes = c.bytes.load(std::sync::atomic::Ordering::Relaxed);
+    let secs = (t - c.started).max(1) as f64;
+    let mut v = json!(c);
+    v["device"] = json!(crate::clients::device_name(&c.user_agent));
+    v["protocol"] = json!(match c.kind.as_str() {
+        "hls" => "HLS",
+        "ts" => "MPEG-TS",
+        "htsp" => "HTSP",
+        "recording" => "recording",
+        other => other,
+    });
+    v["duration_secs"] = json!(t - c.started);
+    v["avg_bps"] = json!((bytes as f64 * 8.0 / secs) as u64);
+    v["idle_secs"] = json!(t - c.last_seen.load(std::sync::atomic::Ordering::Relaxed));
+    v
+}
+
+#[derive(Deserialize)]
+pub struct LogQuery {
+    #[serde(default)]
+    since: u64,
+    category: Option<String>,
+    level: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Log entries for the Logs page (newest `limit` entries after `since`).
+pub async fn logs(Query(q): Query<LogQuery>) -> Js {
+    let buf = crate::logbuf::global();
+    let entries = buf.query(
+        q.since,
+        q.category.as_deref().filter(|c| !c.is_empty()),
+        q.level.as_deref().filter(|l| !l.is_empty()),
+        q.q.as_deref(),
+        q.limit.unwrap_or(500).clamp(1, crate::logbuf::KEEP),
+    );
+    let (counts, last) = buf.summary();
+    Json(json!({
+        "entries": entries,
+        "last_seq": last,
+        "categories": crate::logbuf::CATEGORIES.iter().zip(counts).map(|((id, desc), (_, all, bad))| json!({
+            "id": id, "description": desc, "count": all, "problems": bad
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// Whole log buffer as a text file.
+pub async fn logs_download() -> Response {
+    let body = crate::logbuf::global().dump();
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"simply-dvb.log\"",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Upcoming recordings as a schedule with tuner-conflict detection.
+pub async fn recordings_schedule(AxState(state): AxState<State>) -> ApiResult<Value> {
+    let t = now();
+    let recs: Vec<_> = state
+        .db
+        .recordings()
+        .await?
+        .into_iter()
+        .filter(|r| {
+            (r.status == "scheduled" || r.status == "recording") && r.stop + r.post_padding > t
+        })
+        .collect();
+    let channels = state.db.channels().await?;
+    let services = state.db.services(None).await?;
+    let mux_of = |channel_id: Option<i64>| -> Option<i64> {
+        let c = channels.iter().find(|c| Some(c.id) == channel_id)?;
+        services
+            .iter()
+            .find(|s| Some(s.id) == c.service_id)
+            .map(|s| s.mux_id)
+    };
+    let adapters = state
+        .tuners
+        .status()
+        .iter()
+        .filter(|a| a.enabled)
+        .count()
+        .max(1);
+    // every recording's (start, stop) including padding; at each start, count distinct muxes in use
+    let mut items: Vec<(i64, i64, Option<i64>, i64)> = recs
+        .iter()
+        .map(|r| {
+            (
+                r.start - r.pre_padding,
+                r.stop + r.post_padding,
+                mux_of(r.channel_id),
+                r.id,
+            )
+        })
+        .collect();
+    items.sort();
+    let mut conflicts = std::collections::HashSet::new();
+    for (i, a) in items.iter().enumerate() {
+        let overlapping: Vec<&(i64, i64, Option<i64>, i64)> =
+            items.iter().filter(|b| b.0 < a.1 && b.1 > a.0).collect();
+        let mut muxes: Vec<Option<i64>> = overlapping.iter().map(|b| b.2).collect();
+        muxes.sort();
+        muxes.dedup();
+        if muxes.len() > adapters {
+            // later recordings lose (tvheadend-like: first scheduled wins)
+            let mut sorted = overlapping.clone();
+            sorted.sort_by_key(|b| b.3);
+            let mut used: Vec<Option<i64>> = Vec::new();
+            for b in sorted {
+                if !used.contains(&b.2) {
+                    if used.len() >= adapters {
+                        conflicts.insert(b.3);
+                        continue;
+                    }
+                    used.push(b.2);
+                }
+            }
+        }
+        let _ = i;
+    }
+    let out: Vec<Value> = recs
+        .iter()
+        .map(|r| {
+            let mut v = json!(r);
+            v["mux_id"] = json!(mux_of(r.channel_id));
+            v["conflict"] = json!(conflicts.contains(&r.id));
+            v
+        })
+        .collect();
+    Ok(Json(
+        json!({ "recordings": out, "adapters": adapters, "conflicts": conflicts.len() }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct StatsQuery {
+    #[serde(default)]
+    since: i64,
+}
+
+/// Chart history for the overview page (`since` = last sample time already known).
+pub async fn stats(AxState(state): AxState<State>, Query(q): Query<StatsQuery>) -> Js {
+    Json(json!(state.stats.history(q.since)))
+}
+
+pub async fn clients(AxState(state): AxState<State>) -> Js {
+    Json(json!(state.clients.list()))
+}
+
+// ------------------------------------------------------------ adapters & muxes
+
+pub async fn adapters(AxState(state): AxState<State>) -> Js {
+    Json(json!(state.tuners.status()))
+}
+
+pub async fn adapters_refresh(AxState(state): AxState<State>) -> ApiResult<Value> {
+    let found = state.refresh_adapters().await?;
+    Ok(Json(json!({"ok": true, "count": found.len()})))
+}
+
+#[derive(Deserialize)]
+pub struct AdapterUpdate {
+    enabled: bool,
+    #[serde(default)]
+    priority: i64,
+}
+
+pub async fn adapter_update(
+    AxState(state): AxState<State>,
+    Path(id): Path<String>,
+    Json(r): Json<AdapterUpdate>,
+) -> ApiResult<Value> {
+    state
+        .db
+        .set_adapter_config(&id, r.enabled, r.priority)
+        .await?;
+    state.refresh_adapters().await?;
+    ok()
+}
+
+pub async fn muxes(AxState(state): AxState<State>) -> ApiResult<Value> {
+    let muxes = state.db.muxes().await?;
+    let services = state.db.services(None).await?;
+    let out: Vec<Value> = muxes
+        .iter()
+        .map(|m| {
+            let mut v = json!(m);
+            v["services"] = json!(services.iter().filter(|s| s.mux_id == m.id).count());
+            v["tuned"] = json!(state.tuners.is_tuned(m.id));
+            v["description"] = json!(m.params().describe());
+            v["uhf_channel"] = json!(crate::dvb::uhf_channel_of(m.frequency_hz as u64));
+            v
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+#[derive(Deserialize)]
+pub struct MuxReq {
+    delsys: String,
+    frequency_mhz: f64,
+    #[serde(default = "eight")]
+    bandwidth_mhz: u32,
+    #[serde(default)]
+    plp_id: Option<u32>,
+    /// DVB-C: kS/s
+    #[serde(default)]
+    symbol_rate_ksps: Option<u32>,
+    #[serde(default)]
+    modulation: Option<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+fn eight() -> u32 {
+    8
+}
+fn yes() -> bool {
+    true
+}
+
+impl MuxReq {
+    fn params(&self) -> Result<TuneParams, ApiError> {
+        let delsys = DeliverySystem::parse(&self.delsys)
+            .ok_or_else(|| ApiError::bad("system: dvbt, dvbt2 or dvbc"))?;
+        if !(40.0..=900.0).contains(&self.frequency_mhz) {
+            return Err(ApiError::bad("frequency out of range 40–900 MHz"));
+        }
+        if ![5, 6, 7, 8].contains(&self.bandwidth_mhz) {
+            return Err(ApiError::bad("bandwidth: 5, 6, 7 or 8 MHz"));
+        }
+        Ok(TuneParams {
+            delsys,
+            frequency_hz: (self.frequency_mhz * 1_000_000.0).round() as u64,
+            bandwidth_hz: self.bandwidth_mhz * 1_000_000,
+            plp_id: if delsys.is_cable() { None } else { self.plp_id },
+            symbol_rate: delsys
+                .is_cable()
+                .then(|| self.symbol_rate_ksps.unwrap_or(6900) * 1000),
+            modulation: if delsys.is_cable() {
+                self.modulation
+                    .clone()
+                    .filter(|m| m != "auto" && !m.is_empty())
+            } else {
+                None
+            },
+        })
+    }
+}
+
+pub async fn mux_create(AxState(state): AxState<State>, Json(r): Json<MuxReq>) -> ApiResult<Value> {
+    let id = state.db.upsert_mux(&r.params()?).await?;
+    Ok(Json(json!({"ok": true, "id": id})))
+}
+
+pub async fn mux_update(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+    Json(r): Json<MuxReq>,
+) -> ApiResult<Value> {
+    state.db.update_mux(id, &r.params()?, r.enabled).await?;
+    ok()
+}
+
+pub async fn mux_delete(AxState(state): AxState<State>, Path(id): Path<i64>) -> ApiResult<Value> {
+    state.db.delete_mux(id).await?;
+    ok()
+}
+
+#[derive(Deserialize)]
+pub struct ServicesQuery {
+    mux: Option<i64>,
+}
+
+pub async fn services(
+    AxState(state): AxState<State>,
+    Query(q): Query<ServicesQuery>,
+) -> ApiResult<Value> {
+    let services = state.db.services(q.mux).await?;
+    let channels = state.db.channels().await?;
+    let out: Vec<Value> = services
+        .iter()
+        .map(|s| {
+            let mut v = service_json(s);
+            v["channel_id"] = json!(channels
+                .iter()
+                .find(|c| c.service_id == Some(s.id))
+                .map(|c| c.id));
+            v
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+fn service_json(s: &Service) -> Value {
+    let streams = s.streams();
+    let mut v = json!(s);
+    v["streams"] = json!(streams);
+    v["video"] = json!(streams
+        .iter()
+        .find(|x| x.kind.is_video())
+        .map(|x| x.kind.label()));
+    v["audio"] = json!(streams
+        .iter()
+        .filter(|x| x.kind.is_audio())
+        .map(|x| format!(
+            "{}{}",
+            x.kind.label(),
+            x.lang
+                .as_ref()
+                .map(|l| format!(" ({l})"))
+                .unwrap_or_default()
+        ))
+        .collect::<Vec<_>>());
+    v
+}
+
+// ------------------------------------------------------------ skanowanie
+
+pub async fn scan_presets() -> Js {
+    Json(json!(crate::dvb::scan::presets()
+        .into_iter()
+        .map(|(k, v)| json!({"id": k, "name": v}))
+        .collect::<Vec<_>>()))
+}
+
+pub async fn scan_start(
+    AxState(state): AxState<State>,
+    Json(r): Json<ScanRequest>,
+) -> ApiResult<Value> {
+    scanjob::start(&state, r)
+        .await
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    ok()
+}
+
+pub async fn scan_status(AxState(state): AxState<State>) -> Js {
+    let mut v = json!(state.scan.progress.lock().unwrap().clone());
+    let s = state.settings();
+    v["idle_scan"] = json!({
+        "enabled": s.idle_scan_hours > 0,
+        "every_hours": s.idle_scan_hours,
+        "last": scanjob::last_idle_scan(&state).await,
+    });
+    Json(v)
+}
+
+pub async fn scan_cancel(AxState(state): AxState<State>) -> ApiResult<Value> {
+    scanjob::stop(&state);
+    ok()
+}
+
+// ------------------------------------------------------------ channels
+
+/// Briefly plays every enabled channel whose stream list is unknown (scan timed out
+/// before its PMT arrived) so the codecs get detected. Runs mux by mux in the
+/// background (user priority: it pauses EPG grabbing/idle scans); returns how many channels will be checked.
+pub async fn channels_probe(AxState(state): AxState<State>) -> ApiResult<Value> {
+    use std::sync::atomic::Ordering;
+    if state.probing.load(Ordering::Relaxed) {
+        return Ok(Json(
+            json!({"ok": true, "running": true, "channels": 0, "muxes": 0}),
+        ));
+    }
+    let services: HashMap<i64, Service> = state
+        .db
+        .services(None)
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let mut by_mux: HashMap<i64, Vec<i64>> = HashMap::new();
+    for c in state.db.channels().await? {
+        let Some(s) = c.service_id.and_then(|id| services.get(&id)) else {
+            continue;
+        };
+        if c.enabled && s.streams().is_empty() {
+            by_mux.entry(s.mux_id).or_default().push(c.id);
+        }
+    }
+    let count: usize = by_mux.values().map(|v| v.len()).sum();
+    let muxes = by_mux.len();
+    if count > 0 {
+        state.probing.store(true, Ordering::Relaxed);
+        let st = state.clone();
+        tokio::spawn(async move {
+            for (mux, ids) in by_mux {
+                let mut streams = Vec::new();
+                for id in ids {
+                    match crate::pipeline::open_service(
+                        &st,
+                        id,
+                        "pass",
+                        crate::tuner::Priority::Normal,
+                    )
+                    .await
+                    {
+                        Ok(s) => streams.push(s),
+                        Err(e) => tracing::warn!("stream detection: channel #{id}: {e:#}"),
+                    }
+                }
+                // drain for a few seconds – the PMT repeats at least every 0.5 s
+                let until = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+                while tokio::time::Instant::now() < until && !streams.is_empty() {
+                    for s in streams.iter_mut() {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_millis(50), s.rx.recv())
+                                .await;
+                    }
+                }
+                tracing::info!("stream detection on mux #{mux} done");
+            }
+            st.probing.store(false, Ordering::Relaxed);
+        });
+    }
+    Ok(Json(
+        json!({"ok": true, "running": count > 0, "channels": count, "muxes": muxes}),
+    ))
+}
+
+pub async fn channels(AxState(state): AxState<State>) -> ApiResult<Value> {
+    let channels = state.db.channels().await?;
+    let services: HashMap<i64, Service> = state
+        .db
+        .services(None)
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let muxes: HashMap<i64, crate::db::Mux> = state
+        .db
+        .muxes()
+        .await?
+        .into_iter()
+        .map(|m| (m.id, m))
+        .collect();
+    let t = now();
+    let events = state.db.epg_range(None, t, t + 8 * 3600).await?;
+    let mut by_ch: HashMap<i64, Vec<&crate::db::EpgEvent>> = HashMap::new();
+    for e in &events {
+        by_ch.entry(e.channel_id).or_default().push(e);
+    }
+    let out: Vec<Value> = channels
+        .iter()
+        .map(|c| {
+            let mut v = json!(c);
+            v["uuid"] = json!(c.uuid());
+            let svc = c.service_id.and_then(|id| services.get(&id));
+            if let Some(s) = svc {
+                v["service"] = service_json(s);
+                v["kind"] = json!(s.kind);
+                if let Some(m) = muxes.get(&s.mux_id) {
+                    v["mux"] = json!(m.params().describe());
+                    v["mux_id"] = json!(m.id);
+                }
+            }
+            let evs = by_ch.get(&c.id).cloned().unwrap_or_default();
+            v["now"] = json!(evs.iter().find(|e| e.start <= t && e.stop > t));
+            v["next"] = json!(evs.iter().find(|e| e.start > t));
+            v["icon_url"] = json!(if c.icon.is_empty() {
+                Value::Null
+            } else {
+                json!(format!("/icons/{}.png?v={}", c.id, icon_version(&state, c)))
+            });
+            v
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+fn icon_version(state: &State, c: &Channel) -> u64 {
+    if c.icon == "local" {
+        std::fs::metadata(crate::icons::icon_path(state, c.id))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    } else {
+        c.icon.len() as u64
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ChannelCreate {
+    #[serde(default)]
+    service_ids: Vec<i64>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+pub async fn channel_create(
+    AxState(state): AxState<State>,
+    Json(r): Json<ChannelCreate>,
+) -> ApiResult<Value> {
+    let mut ids = Vec::new();
+    for sid in r.service_ids {
+        let Some(s) = state.db.service(sid).await? else {
+            continue;
+        };
+        if state.db.channel_for_service(sid).await?.is_some() {
+            continue;
+        }
+        let n = state.db.next_channel_number().await?;
+        let grp = if s.kind == "radio" { "Radio" } else { "TV" };
+        ids.push(
+            state
+                .db
+                .create_channel(n, r.name.as_deref().unwrap_or(&s.name), Some(sid), grp)
+                .await?,
+        );
+    }
+    Ok(Json(json!({"ok": true, "ids": ids})))
+}
+
+#[derive(Deserialize)]
+pub struct ChannelUpdate {
+    number: Option<i64>,
+    name: Option<String>,
+    enabled: Option<bool>,
+    grp: Option<String>,
+    icon: Option<String>,
+    epg_id: Option<String>,
+    service_id: Option<Option<i64>>,
+}
+
+pub async fn channel_update(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+    Json(r): Json<ChannelUpdate>,
+) -> ApiResult<Value> {
+    let mut c = state
+        .db
+        .channel(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("channel does not exist"))?;
+    if let Some(n) = r.number {
+        if !(0..=99_999).contains(&n) {
+            return Err(ApiError::bad("channel number must be 0–99999"));
+        }
+        c.number = n;
+    }
+    if let Some(n) = r.name {
+        let n = n.trim().to_string();
+        if n.is_empty() || n.len() > 120 {
+            return Err(ApiError::bad("channel name must be 1–120 characters"));
+        }
+        c.name = n;
+    }
+    if let Some(e) = r.enabled {
+        c.enabled = e;
+    }
+    if let Some(g) = r.grp {
+        c.grp = g.trim().chars().take(60).collect();
+    }
+    if let Some(i) = r.icon {
+        let i = i.trim();
+        if !(i.is_empty() || i == "local" || i.starts_with("http://") || i.starts_with("https://"))
+        {
+            return Err(ApiError::bad("icon: http(s) URL or empty"));
+        }
+        c.icon = i.to_string();
+    }
+    if let Some(e) = r.epg_id {
+        c.epg_id = e.trim().to_string();
+    }
+    if let Some(s) = r.service_id {
+        if let Some(sid) = s {
+            state
+                .db
+                .service(sid)
+                .await?
+                .ok_or_else(|| ApiError::bad("service does not exist"))?;
+        }
+        c.service_id = s;
+    }
+    state.db.update_channel(&c).await?;
+    ok()
+}
+
+pub async fn channel_delete(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+) -> ApiResult<Value> {
+    state.db.delete_channel(id).await?;
+    let _ = tokio::fs::remove_file(crate::icons::icon_path(&state, id)).await;
+    ok()
+}
+
+#[derive(Deserialize)]
+pub struct OrderReq {
+    ids: Vec<i64>,
+}
+
+pub async fn channels_order(
+    AxState(state): AxState<State>,
+    Json(r): Json<OrderReq>,
+) -> ApiResult<Value> {
+    state.db.reorder_channels(&r.ids).await?;
+    ok()
+}
+
+#[derive(Deserialize)]
+pub struct ShareReq {
+    enabled: bool,
+    #[serde(default)]
+    regenerate: bool,
+}
+
+pub async fn channel_share(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+    Json(r): Json<ShareReq>,
+) -> ApiResult<Value> {
+    let mut c = state
+        .db
+        .channel(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("channel does not exist"))?;
+    if r.regenerate || c.share_token.is_none() {
+        c.share_token = Some(auth::random_token(18));
+    }
+    c.share_enabled = r.enabled;
+    state.db.update_channel(&c).await?;
+    Ok(Json(
+        json!({"ok": true, "token": c.share_token, "enabled": c.share_enabled}),
+    ))
+}
+
+pub async fn channel_icon_upload(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> ApiResult<Value> {
+    let mut c = state
+        .db
+        .channel(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("channel does not exist"))?;
+    crate::icons::save_icon(&state, &mut c, &body)
+        .await
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    ok()
+}
+
+pub async fn channel_icon_delete(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+) -> ApiResult<Value> {
+    let mut c = state
+        .db
+        .channel(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("channel does not exist"))?;
+    c.icon.clear();
+    state.db.update_channel(&c).await?;
+    let _ = tokio::fs::remove_file(crate::icons::icon_path(&state, id)).await;
+    ok()
+}
+
+#[derive(Deserialize)]
+pub struct IconSearch {
+    #[serde(default)]
+    ids: Vec<i64>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+pub async fn icons_search(
+    AxState(state): AxState<State>,
+    Json(r): Json<IconSearch>,
+) -> ApiResult<Value> {
+    let channels: Vec<Channel> = state
+        .db
+        .channels()
+        .await?
+        .into_iter()
+        .filter(|c| r.ids.is_empty() || r.ids.contains(&c.id))
+        .filter(|c| c.icon.is_empty() || r.overwrite)
+        .collect();
+    // a single channel (edit dialog) is answered directly
+    if r.ids.len() == 1 {
+        let mut found = Vec::new();
+        let mut missing = Vec::new();
+        for mut c in channels {
+            match crate::icons::find_icon(&state, &mut c).await {
+                Ok(Some(url)) => found.push(json!({"id": c.id, "name": c.name, "url": url})),
+                Ok(None) => missing.push(c.name.clone()),
+                Err(e) => missing.push(format!("{} ({e:#})", c.name)),
+            }
+        }
+        return Ok(Json(
+            json!({"found": found, "missing": missing, "running": false}),
+        ));
+    }
+    // many channels: run in the background (several HTTP lookups per channel) and let the
+    // panel poll the progress, so a reverse proxy timeout cannot cut the request off
+    {
+        let mut job = state.icon_job.lock().unwrap();
+        if job.running {
+            return Ok(Json(json!(*job)));
+        }
+        *job = crate::icons::IconJob {
+            running: true,
+            total: channels.len(),
+            ..Default::default()
+        };
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        use futures_util::StreamExt;
+        let results = futures_util::stream::iter(channels.into_iter().map(|mut c| {
+            let st = st.clone();
+            async move {
+                let r = crate::icons::find_icon(&st, &mut c).await;
+                let mut job = st.icon_job.lock().unwrap();
+                job.done += 1;
+                match r {
+                    Ok(Some(_)) => job.found.push(c.name.clone()),
+                    Ok(None) => job.missing.push(c.name.clone()),
+                    Err(e) => job.missing.push(format!("{} ({e:#})", c.name)),
+                }
+            }
+        }))
+        .buffer_unordered(6)
+        .collect::<Vec<()>>();
+        results.await;
+        st.icon_job.lock().unwrap().running = false;
+    });
+    Ok(Json(json!(*state.icon_job.lock().unwrap())))
+}
+
+/// Progress of the background icon search.
+pub async fn icons_search_status(AxState(state): AxState<State>) -> Js {
+    Json(json!(*state.icon_job.lock().unwrap()))
+}
+
+// ------------------------------------------------------------ EPG
+
+#[derive(Deserialize)]
+pub struct EpgQuery {
+    from: Option<i64>,
+    to: Option<i64>,
+    channel: Option<i64>,
+}
+
+pub async fn epg(AxState(state): AxState<State>, Query(q): Query<EpgQuery>) -> ApiResult<Value> {
+    let from = q.from.unwrap_or_else(|| now() - 3600);
+    let to = q.to.unwrap_or(from + 12 * 3600).min(from + 15 * 86400);
+    Ok(Json(json!(state.db.epg_range(q.channel, from, to).await?)))
+}
+
+pub async fn epg_grab(AxState(state): AxState<State>) -> ApiResult<Value> {
+    sqlx::query("UPDATE muxes SET last_epg = NULL")
+        .execute(&state.db.pool)
+        .await
+        .map_err(anyhow::Error::from)?;
+    state.epg_wakeup.notify_one();
+    ok()
+}
+
+pub async fn epg_xmltv(AxState(state): AxState<State>) -> ApiResult<Value> {
+    if state.settings().xmltv_sources.iter().all(|s| !s.enabled) {
+        return Err(ApiError::bad("no enabled XMLTV sources in settings"));
+    }
+    crate::epg::import_all(&state).await;
+    Ok(Json(json!(state.epg_status.lock().unwrap().clone())))
+}
+
+pub async fn epg_status(AxState(state): AxState<State>) -> ApiResult<Value> {
+    let st = state.epg_status.lock().unwrap().clone();
+    Ok(Json(
+        json!({"status": st, "events": state.db.epg_count().await?}),
+    ))
+}
+
+// ------------------------------------------------------------ recordings
+
+pub async fn recordings(AxState(state): AxState<State>) -> ApiResult<Value> {
+    let recs = state.db.recordings().await?;
+    let out: Vec<Value> = recs
+        .iter()
+        .map(|r| {
+            let mut v = json!(r);
+            v["file_name"] = json!(std::path::Path::new(&r.file)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string()));
+            v
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+#[derive(Deserialize)]
+pub struct RecCreate {
+    channel_id: Option<i64>,
+    event_id: Option<i64>,
+    title: Option<String>,
+    start: Option<i64>,
+    stop: Option<i64>,
+}
+
+pub async fn recording_create(
+    AxState(state): AxState<State>,
+    Json(r): Json<RecCreate>,
+) -> ApiResult<Value> {
+    let s = state.settings();
+    let (channel_id, title, desc, start, stop) = if let Some(eid) = r.event_id {
+        let e = state
+            .db
+            .epg_event(eid)
+            .await?
+            .ok_or_else(|| ApiError::not_found("programme does not exist"))?;
+        (
+            e.channel_id,
+            e.title,
+            if e.description.is_empty() {
+                e.summary
+            } else {
+                e.description
+            },
+            e.start,
+            e.stop,
+        )
+    } else {
+        let ch = r
+            .channel_id
+            .ok_or_else(|| ApiError::bad("choose a channel"))?;
+        let start = r.start.unwrap_or_else(now);
+        let stop = r.stop.ok_or_else(|| ApiError::bad("set the end time"))?;
+        (
+            ch,
+            r.title.unwrap_or_else(|| "Nagranie".into()),
+            String::new(),
+            start,
+            stop,
+        )
+    };
+    if stop <= start || stop - start > 12 * 3600 {
+        return Err(ApiError::bad("invalid recording time (max. 12 h)"));
+    }
+    if stop < now() {
+        return Err(ApiError::bad("the programme has already ended"));
+    }
+    let channel = state
+        .db
+        .channel(channel_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("channel does not exist"))?;
+    let manual = r.event_id.is_none();
+    let pre = if manual {
+        0
+    } else {
+        s.recording_pre_padding_min as i64 * 60
+    };
+    let post = if manual {
+        0
+    } else {
+        s.recording_post_padding_min as i64 * 60
+    };
+    let id = state
+        .db
+        .create_recording(&channel, title.trim(), &desc, start, stop, pre, post)
+        .await?;
+    state.rec_wakeup.notify_one();
+    Ok(Json(json!({"ok": true, "id": id})))
+}
+
+#[derive(Deserialize)]
+pub struct RecUpdate {
+    title: String,
+    start: i64,
+    stop: i64,
+}
+
+pub async fn recording_update(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+    Json(r): Json<RecUpdate>,
+) -> ApiResult<Value> {
+    let rec = state
+        .db
+        .recording(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("recording does not exist"))?;
+    if rec.status != "scheduled" && rec.status != "recording" {
+        return Err(ApiError::bad(
+            "only scheduled or running recordings can be changed",
+        ));
+    }
+    if r.stop <= r.start {
+        return Err(ApiError::bad("end must be after start"));
+    }
+    state
+        .db
+        .update_recording_times(id, &r.title, r.start, r.stop)
+        .await?;
+    ok()
+}
+
+pub async fn recording_stop(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+) -> ApiResult<Value> {
+    if !crate::recorder::stop_recording(&state, id) {
+        state.db.set_recording_status(id, "cancelled", "").await?;
+    }
+    ok()
+}
+
+pub async fn recording_delete(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+) -> ApiResult<Value> {
+    let rec = state
+        .db
+        .recording(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("recording does not exist"))?;
+    crate::recorder::stop_recording(&state, id);
+    crate::recorder::remove_recording(&state, &rec).await?;
+    ok()
+}
+
+// ------------------------------------------------------------ settings
+
+pub async fn settings_get(AxState(state): AxState<State>) -> Js {
+    let mut v = json!(state.settings());
+    v["profiles"] = json!(crate::pipeline::PROFILES
+        .iter()
+        .map(|(k, d)| json!({"id": k, "name": d}))
+        .collect::<Vec<_>>());
+    v["data_dir"] = json!(state.opts.data_dir);
+    // current addresses of DDNS host names used in the access lists
+    let mut resolved = serde_json::Map::new();
+    for h in crate::acl::all_hosts(&state).await {
+        let ips = crate::acl::resolved(&h).unwrap_or_default();
+        resolved.insert(
+            h,
+            json!(ips.iter().map(|i| i.to_string()).collect::<Vec<_>>()),
+        );
+    }
+    v["acl_resolved"] = Value::Object(resolved);
+    Json(v)
+}
+
+pub async fn settings_put(
+    AxState(state): AxState<State>,
+    Json(mut s): Json<Settings>,
+) -> ApiResult<Value> {
+    s.validate().map_err(ApiError::bad)?;
+    let acl: Vec<_> = s
+        .stream_open_cidrs
+        .iter()
+        .chain(s.panel_allow_cidrs.iter())
+        .cloned()
+        .collect();
+    resolve_now(&acl).await;
+    state.save_settings(s).await?;
+    ok()
+}
+
+// ------------------------------------------------------------ users
+
+pub async fn users(AxState(state): AxState<State>) -> ApiResult<Value> {
+    Ok(Json(json!(state.db.users().await?)))
+}
+
+#[derive(Deserialize)]
+pub struct UserReq {
+    username: Option<String>,
+    password: Option<String>,
+    role: Option<String>,
+}
+
+fn check_role(r: &Option<String>) -> Result<(), ApiError> {
+    match r.as_deref() {
+        None | Some("admin") | Some("viewer") => Ok(()),
+        _ => Err(ApiError::bad("role: admin or viewer")),
+    }
+}
+
+pub async fn user_create(
+    AxState(state): AxState<State>,
+    Json(r): Json<UserReq>,
+) -> ApiResult<Value> {
+    check_role(&r.role)?;
+    let name = r.username.unwrap_or_default().trim().to_string();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-@".contains(c))
+    {
+        return Err(ApiError::bad("invalid username"));
+    }
+    let pw = r.password.unwrap_or_default();
+    if pw.chars().count() < 8 {
+        return Err(ApiError::bad("password must be at least 8 characters"));
+    }
+    if state.db.user_by_name(&name).await?.is_some() {
+        return Err(ApiError::bad("user already exists"));
+    }
+    let id = state
+        .db
+        .create_user(
+            &name,
+            &auth::hash_password(&pw)?,
+            r.role.as_deref().unwrap_or("viewer"),
+        )
+        .await?;
+    Ok(Json(json!({"ok": true, "id": id})))
+}
+
+pub async fn user_update(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(me)): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+    Json(r): Json<UserReq>,
+) -> ApiResult<Value> {
+    check_role(&r.role)?;
+    if id == me.id && r.role.as_deref().is_some_and(|x| x != "admin") {
+        return Err(ApiError::bad(
+            "you cannot remove your own administrator role",
+        ));
+    }
+    let hash = match r.password.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) if p.chars().count() < 8 => {
+            return Err(ApiError::bad("password must be at least 8 characters"))
+        }
+        Some(p) => Some(auth::hash_password(p)?),
+        None => None,
+    };
+    state
+        .db
+        .update_user(id, hash.as_deref(), r.role.as_deref())
+        .await?;
+    ok()
+}
+
+pub async fn user_delete(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(me)): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+) -> ApiResult<Value> {
+    if id == me.id {
+        return Err(ApiError::bad("you cannot delete your own account"));
+    }
+    state.db.delete_user(id).await?;
+    ok()
+}
+
+// ------------------------------------------------------------ access tokens
+
+pub async fn tokens(AxState(state): AxState<State>) -> ApiResult<Value> {
+    Ok(Json(json!(state.db.tokens().await?)))
+}
+
+#[derive(Deserialize)]
+pub struct TokenReq {
+    name: String,
+    #[serde(default)]
+    allow_cidrs: String,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+/// Resolves host names of a freshly saved access list so they work immediately.
+async fn resolve_now(list: &[crate::acl::AclEntry]) {
+    let hosts: Vec<String> = list
+        .iter()
+        .filter_map(|e| match e {
+            crate::acl::AclEntry::Host(h) => Some(h.clone()),
+            _ => None,
+        })
+        .collect();
+    if !hosts.is_empty() {
+        crate::acl::refresh(hosts).await;
+    }
+}
+
+pub async fn token_create(
+    AxState(state): AxState<State>,
+    Json(r): Json<TokenReq>,
+) -> ApiResult<Value> {
+    resolve_now(&parse_cidrs(&r.allow_cidrs).map_err(ApiError::bad)?).await;
+    if r.name.trim().is_empty() {
+        return Err(ApiError::bad("enter a token name (e.g. Living room TV)"));
+    }
+    let token = auth::random_token(24);
+    let id = state
+        .db
+        .create_token(r.name.trim(), &token, r.allow_cidrs.trim())
+        .await?;
+    Ok(Json(json!({"ok": true, "id": id, "token": token})))
+}
+
+pub async fn token_update(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+    Json(r): Json<TokenReq>,
+) -> ApiResult<Value> {
+    resolve_now(&parse_cidrs(&r.allow_cidrs).map_err(ApiError::bad)?).await;
+    state
+        .db
+        .update_token(id, r.name.trim(), r.allow_cidrs.trim(), r.enabled)
+        .await?;
+    ok()
+}
+
+pub async fn token_delete(AxState(state): AxState<State>, Path(id): Path<i64>) -> ApiResult<Value> {
+    state.db.delete_token(id).await?;
+    ok()
+}
+
+/// Ready-made M3U/EPG URLs to copy in the panel.
+pub async fn links(
+    AxState(state): AxState<State>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let base = auth::base_url(&state, peer, &headers);
+    let s = state.settings();
+    // stream port URL (tvheadend-compatible): same host, port 9981 (unless a public URL is set)
+    let stream_base = match state.opts.stream_port {
+        Some(port)
+            if s.public_url.is_empty()
+                && state
+                    .stream_port_active
+                    .load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            let (scheme, rest) = base.split_once("://").unwrap_or(("http", &base));
+            let host = if rest.starts_with('[') {
+                rest.split_once(']')
+                    .map(|(h, _)| format!("{h}]"))
+                    .unwrap_or(rest.to_string())
+            } else {
+                rest.split(':').next().unwrap_or(rest).to_string()
+            };
+            Some(format!("{scheme}://{host}:{port}"))
+        }
+        _ => None,
+    };
+    let sb = stream_base.clone().unwrap_or(base.clone());
+    let tokens = state.db.tokens().await?;
+    let mk = |name: String, q: &str, tq: &str| {
+        json!({
+            "name": name,
+            "m3u": format!("{base}/playlist.m3u{q}"),
+            "m3u_hls": format!("{base}/playlist.m3u?format=hls{}", q.replacen('?', "&", 1)),
+            "epg": format!("{base}/epg.xml{q}"),
+            "tvh_playlist": format!("{sb}/playlist{tq}"),
+            "tvh_xmltv": format!("{sb}/xmltv/channels{tq}"),
+        })
+    };
+    let mut list = vec![mk("Local network (no token)".into(), "", "")];
+    for t in tokens.iter().filter(|t| t.enabled) {
+        list.push(mk(
+            format!("Token: {}", t.name),
+            &format!("?token={}", t.token),
+            &format!("?auth={}", t.token),
+        ));
+    }
+    Ok(Json(json!({
+        "base": base,
+        "stream_base": stream_base,
+        "stream_port": state.opts.stream_port,
+        "stream_port_active": state.stream_port_active.load(std::sync::atomic::Ordering::Relaxed),
+        "htsp_port": state.opts.htsp_port,
+        "htsp_port_active": state.htsp_port_active.load(std::sync::atomic::Ordering::Relaxed),
+        "default_format": s.m3u_format,
+        "links": list,
+    })))
+}
+
+// ------------------------------------------------------------ recording rules (series)
+
+pub async fn autorecs(AxState(state): AxState<State>) -> ApiResult<Value> {
+    Ok(Json(json!(state.db.autorecs().await?)))
+}
+
+#[derive(Deserialize)]
+pub struct AutoRecReq {
+    name: String,
+    pattern: String,
+    #[serde(default)]
+    channel_id: Option<i64>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+impl AutoRecReq {
+    fn check(&self) -> Result<(), ApiError> {
+        if self.pattern.trim().is_empty() || self.pattern.len() > 200 {
+            return Err(ApiError::bad("enter a title pattern (1–200 characters)"));
+        }
+        Ok(())
+    }
+    fn name(&self) -> String {
+        let n = self.name.trim();
+        if n.is_empty() {
+            self.pattern.trim().to_string()
+        } else {
+            n.chars().take(80).collect()
+        }
+    }
+}
+
+pub async fn autorec_create(
+    AxState(state): AxState<State>,
+    Json(r): Json<AutoRecReq>,
+) -> ApiResult<Value> {
+    r.check()?;
+    let id = state
+        .db
+        .create_autorec(&r.name(), r.pattern.trim(), r.channel_id, r.enabled)
+        .await?;
+    let created = crate::recorder::run_autorec(&state).await?;
+    Ok(Json(json!({"ok": true, "id": id, "scheduled": created})))
+}
+
+pub async fn autorec_update(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+    Json(r): Json<AutoRecReq>,
+) -> ApiResult<Value> {
+    r.check()?;
+    state
+        .db
+        .update_autorec(id, &r.name(), r.pattern.trim(), r.channel_id, r.enabled)
+        .await?;
+    let created = crate::recorder::run_autorec(&state).await?;
+    Ok(Json(json!({"ok": true, "scheduled": created})))
+}
+
+pub async fn autorec_delete(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+) -> ApiResult<Value> {
+    state.db.delete_autorec(id).await?;
+    // scheduled (not yet started) recordings from this rule
+    sqlx::query(
+        "UPDATE recordings SET status = 'cancelled' WHERE autorec_id = ? AND status = 'scheduled'",
+    )
+    .bind(id)
+    .execute(&state.db.pool)
+    .await
+    .map_err(anyhow::Error::from)?;
+    ok()
+}
+
+/// Preview: which programmes within the next 48 h match the pattern.
+#[derive(Deserialize)]
+pub struct AutoRecPreview {
+    pattern: String,
+    channel_id: Option<i64>,
+}
+
+pub async fn autorec_preview(
+    AxState(state): AxState<State>,
+    Query(q): Query<AutoRecPreview>,
+) -> ApiResult<Value> {
+    let re = crate::recorder::compile_pattern(&q.pattern);
+    let t = now();
+    let evs = state.db.epg_range(q.channel_id, t, t + 48 * 3600).await?;
+    let m: Vec<_> = evs
+        .into_iter()
+        .filter(|e| e.start > t && re.is_match(&e.title))
+        .take(50)
+        .collect();
+    Ok(Json(json!(m)))
+}
+
+// ------------------------------------------------------------ configuration backup
+
+pub async fn backup(AxState(state): AxState<State>) -> Result<Response, ApiError> {
+    let db = &state.db;
+    let data = json!({
+        "format": "simply-dvb-backup",
+        "version": 1,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "created": now(),
+        "settings": state.settings(),
+        "muxes": db.muxes().await?,
+        "services": db.services(None).await?,
+        "channels": db.channels().await?,
+        "autorec": db.autorecs().await?,
+        "tokens": db.tokens().await?,
+    });
+    let name = format!(
+        "simply-dvb-backup-{}.json",
+        chrono::Local::now().format("%Y%m%d-%H%M")
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        serde_json::to_string_pretty(&data).map_err(anyhow::Error::from)?,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct Backup {
+    format: String,
+    settings: Settings,
+    muxes: Vec<crate::db::Mux>,
+    services: Vec<Service>,
+    channels: Vec<Channel>,
+    #[serde(default)]
+    autorec: Vec<crate::db::AutoRec>,
+    #[serde(default)]
+    tokens: Vec<crate::db::AccessToken>,
+}
+
+pub async fn restore(AxState(state): AxState<State>, Json(b): Json<Backup>) -> ApiResult<Value> {
+    // also accept backups made before the project was renamed
+    if b.format != "simply-dvb-backup" && b.format != "simple-dvbt-backup" {
+        return Err(ApiError::bad("this is not a simply-dvb backup"));
+    }
+    let mut settings = b.settings.clone();
+    settings.validate().map_err(ApiError::bad)?;
+    let mut tx = state.db.pool.begin().await.map_err(anyhow::Error::from)?;
+    let e = |x: sqlx::Error| ApiError::from(anyhow::Error::from(x));
+    for t in ["autorec", "channels", "services", "muxes", "access_tokens"] {
+        sqlx::query(&format!("DELETE FROM {t}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(e)?;
+    }
+    for m in &b.muxes {
+        sqlx::query("INSERT INTO muxes(id, delsys, medium, frequency_hz, bandwidth_hz, plp_id, symbol_rate, modulation, onid, ts_id, network_name, enabled, last_scan, last_epg) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(m.id).bind(&m.delsys).bind(&m.medium).bind(m.frequency_hz).bind(m.bandwidth_hz).bind(m.plp_id).bind(m.symbol_rate).bind(&m.modulation).bind(m.onid)
+            .bind(m.ts_id)
+            .bind(&m.network_name).bind(m.enabled).bind(m.last_scan).bind(m.last_epg)
+            .execute(&mut *tx).await.map_err(e)?;
+    }
+    for s in &b.services {
+        sqlx::query("INSERT INTO services(id, mux_id, sid, name, provider, service_type, kind, lcn, pmt_pid, pcr_pid, streams, scrambled, last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(s.id).bind(s.mux_id).bind(s.sid).bind(&s.name).bind(&s.provider).bind(s.service_type).bind(&s.kind).bind(s.lcn)
+            .bind(s.pmt_pid).bind(s.pcr_pid).bind(&s.streams).bind(s.scrambled).bind(s.last_seen)
+            .execute(&mut *tx).await.map_err(e)?;
+    }
+    for c in &b.channels {
+        sqlx::query("INSERT INTO channels(id, number, name, service_id, enabled, grp, icon, epg_id, share_token, share_enabled, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(c.id).bind(c.number).bind(&c.name).bind(c.service_id).bind(c.enabled).bind(&c.grp).bind(&c.icon).bind(&c.epg_id)
+            .bind(&c.share_token).bind(c.share_enabled).bind(c.created_at)
+            .execute(&mut *tx).await.map_err(e)?;
+    }
+    for a in &b.autorec {
+        sqlx::query("INSERT INTO autorec(id, name, pattern, channel_id, enabled, created_at) VALUES(?,?,?,?,?,?)")
+            .bind(a.id).bind(&a.name).bind(&a.pattern).bind(a.channel_id).bind(a.enabled).bind(a.created_at)
+            .execute(&mut *tx).await.map_err(e)?;
+    }
+    for t in &b.tokens {
+        sqlx::query("INSERT INTO access_tokens(id, name, token, allow_cidrs, enabled, created_at, last_used) VALUES(?,?,?,?,?,?,?)")
+            .bind(t.id).bind(&t.name).bind(&t.token).bind(&t.allow_cidrs).bind(t.enabled).bind(t.created_at).bind(t.last_used)
+            .execute(&mut *tx).await.map_err(e)?;
+    }
+    tx.commit().await.map_err(e)?;
+    state.save_settings(settings).await?;
+    Ok(Json(
+        json!({"ok": true, "channels": b.channels.len(), "muxes": b.muxes.len()}),
+    ))
+}
+
+/// Channels known from imported XMLTV sources (e.g. epg.ovh) – for mapping the "EPG ID".
+pub async fn xmltv_channels(AxState(state): AxState<State>) -> ApiResult<Value> {
+    let list = crate::epg::xmltv_channels(&state).await;
+    Ok(Json(json!(list
+        .into_iter()
+        .map(|(id, names)| json!({"id": id, "names": names}))
+        .collect::<Vec<_>>())))
+}

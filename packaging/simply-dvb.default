@@ -1,0 +1,17 @@
+# simply-dvb service configuration (systemd: EnvironmentFile)
+# One VARIABLE=value per line; put comments on their own lines (systemd keeps "# ..." after a value).
+# Web panel + API (streams are available here too)
+SIMPLY_DVB_LISTEN=0.0.0.0:9980
+# Separate tvheadend-compatible stream/playlist/EPG port (no panel). "off" = disabled.
+# While tvheadend still holds this port, simply-dvb waits and takes it over once tvheadend is stopped.
+SIMPLY_DVB_STREAM_LISTEN=0.0.0.0:9981
+# HTSP (tvheadend binary protocol: Kodi HTSP client, TVHClient, PVR apps). "off" = disabled.
+SIMPLY_DVB_HTSP_LISTEN=0.0.0.0:9982
+# Data directory (database, icons, recordings). If changed, also add it to ReadWritePaths (systemctl edit simply-dvb).
+SIMPLY_DVB_DATA_DIR=/var/lib/simply-dvb
+# DVB device directory
+SIMPLY_DVB_DEV_ROOT=/dev/dvb
+# Virtual adapter with .ts files (testing without a card), e.g. /var/lib/simply-dvb/virtual
+#SIMPLY_DVB_VIRTUAL_DIR=
+# Log level
+#RUST_LOG=simply_dvb=debug,warn

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = "purge" ]; then
+    rm -rf /var/lib/simply-dvb
+    if getent passwd simply-dvb >/dev/null; then
+        deluser --system simply-dvb >/dev/null 2>&1 || true
+    fi
+    if getent group simply-dvb >/dev/null; then
+        delgroup --system simply-dvb >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

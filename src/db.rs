@@ -1,0 +1,1060 @@
+//! Data layer (SQLite via sqlx).
+
+use crate::dvb::scan::{FoundMux, FoundService};
+use crate::dvb::{DeliverySystem, TuneParams};
+use crate::ts::tables::PmtStream;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{FromRow, SqlitePool};
+use std::path::Path;
+use std::str::FromStr;
+
+pub fn medium_of(p: &TuneParams) -> &'static str {
+    if p.delsys.is_cable() {
+        "cable"
+    } else {
+        "terrestrial"
+    }
+}
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+#[derive(Clone)]
+pub struct Db {
+    pub pool: SqlitePool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    #[serde(skip_serializing)]
+    pub password_hash: String,
+    pub role: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Mux {
+    pub id: i64,
+    pub delsys: String,
+    pub medium: String,
+    pub frequency_hz: i64,
+    pub bandwidth_hz: i64,
+    pub plp_id: Option<i64>,
+    pub symbol_rate: Option<i64>,
+    pub modulation: Option<String>,
+    pub onid: Option<i64>,
+    pub ts_id: Option<i64>,
+    pub network_name: String,
+    pub enabled: bool,
+    pub last_scan: Option<i64>,
+    pub last_epg: Option<i64>,
+}
+
+impl Mux {
+    pub fn params(&self) -> TuneParams {
+        TuneParams {
+            delsys: DeliverySystem::parse(&self.delsys).unwrap_or(DeliverySystem::Dvbt2),
+            frequency_hz: self.frequency_hz as u64,
+            bandwidth_hz: self.bandwidth_hz as u32,
+            plp_id: self.plp_id.map(|p| p as u32),
+            symbol_rate: self.symbol_rate.map(|s| s as u32),
+            modulation: self.modulation.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Service {
+    pub id: i64,
+    pub mux_id: i64,
+    pub sid: i64,
+    pub name: String,
+    pub provider: String,
+    pub service_type: i64,
+    pub kind: String,
+    pub lcn: Option<i64>,
+    pub pmt_pid: i64,
+    pub pcr_pid: i64,
+    pub streams: String,
+    pub scrambled: bool,
+    pub last_seen: i64,
+}
+
+impl Service {
+    pub fn streams(&self) -> Vec<PmtStream> {
+        serde_json::from_str(&self.streams).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Channel {
+    pub id: i64,
+    pub number: i64,
+    pub name: String,
+    pub service_id: Option<i64>,
+    pub enabled: bool,
+    pub grp: String,
+    pub icon: String,
+    pub epg_id: String,
+    pub share_token: Option<String>,
+    pub share_enabled: bool,
+    pub created_at: i64,
+}
+
+impl Channel {
+    /// Stable tvheadend-style identifier (32 hex chars), used in M3U/XMLTV.
+    pub fn uuid(&self) -> String {
+        use sha2::Digest;
+        // The seed keeps the project's original name on purpose: changing it would change every
+        // channel UUID and break playlists/EPG mappings already configured in clients.
+        let d = sha2::Sha256::digest(format!("simple-dvbt/channel/{}", self.id).as_bytes());
+        d.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Channel id in XMLTV / tvg-id (UUID by default, like tvheadend).
+    pub fn xmltv_id(&self) -> String {
+        if self.epg_id.is_empty() {
+            self.uuid()
+        } else {
+            self.epg_id.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct EpgEvent {
+    pub id: i64,
+    pub channel_id: i64,
+    pub start: i64,
+    pub stop: i64,
+    pub title: String,
+    pub summary: String,
+    pub description: String,
+    pub genre: String,
+    pub rating: Option<i64>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Recording {
+    pub id: i64,
+    pub channel_id: Option<i64>,
+    pub channel_name: String,
+    pub title: String,
+    pub description: String,
+    pub start: i64,
+    pub stop: i64,
+    pub pre_padding: i64,
+    pub post_padding: i64,
+    pub status: String,
+    pub error: String,
+    pub file: String,
+    pub size: i64,
+    pub duration: f64,
+    pub created_at: i64,
+    pub autorec_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct AutoRec {
+    pub id: i64,
+    pub name: String,
+    pub pattern: String,
+    pub channel_id: Option<i64>,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct AccessToken {
+    pub id: i64,
+    pub name: String,
+    pub token: String,
+    pub allow_cidrs: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub last_used: Option<i64>,
+}
+
+/// New EPG event to store.
+#[derive(Debug, Clone)]
+pub struct NewEpg {
+    pub channel_id: i64,
+    pub start: i64,
+    pub stop: i64,
+    pub title: String,
+    pub summary: String,
+    pub description: String,
+    pub genre: String,
+    pub rating: Option<i64>,
+}
+
+impl Db {
+    pub async fn open(path: &Path) -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(10));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(opts)
+            .await
+            .context("opening the SQLite database")?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .context("database migrations")?;
+        Ok(Db { pool })
+    }
+
+    pub async fn memory() -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Db { pool })
+    }
+
+    // ------------------------------------------------------------ settings
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ users
+
+    pub async fn users(&self) -> Result<Vec<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users ORDER BY username")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn user_count(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    pub async fn user_by_name(&self, name: &str) -> Result<Option<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE username = ?")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn user(&self, id: i64) -> Result<Option<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn create_user(&self, name: &str, hash: &str, role: &str) -> Result<i64> {
+        let r = sqlx::query(
+            "INSERT INTO users(username, password_hash, role, created_at) VALUES(?, ?, ?, ?)",
+        )
+        .bind(name)
+        .bind(hash)
+        .bind(role)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.last_insert_rowid())
+    }
+
+    pub async fn update_user(&self, id: i64, hash: Option<&str>, role: Option<&str>) -> Result<()> {
+        if let Some(h) = hash {
+            sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+                .bind(h)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(r) = role {
+            sqlx::query("UPDATE users SET role = ? WHERE id = ?")
+                .bind(r)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_user(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ sessions
+
+    pub async fn create_session(
+        &self,
+        token_hash: &str,
+        user_id: i64,
+        ttl: i64,
+        ip: &str,
+    ) -> Result<()> {
+        let n = now();
+        sqlx::query("INSERT INTO sessions(token_hash, user_id, created_at, expires_at, ip) VALUES(?, ?, ?, ?, ?)")
+            .bind(token_hash)
+            .bind(user_id)
+            .bind(n)
+            .bind(n + ttl)
+            .bind(ip)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM sessions WHERE expires_at < ?")
+            .bind(n)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn session_user(&self, token_hash: &str) -> Result<Option<User>> {
+        Ok(sqlx::query_as(
+            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn delete_session(&self, token_hash: &str) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ adapters
+
+    pub async fn adapter_config(&self, id: &str) -> Result<(bool, i64)> {
+        let r: Option<(bool, i64)> =
+            sqlx::query_as("SELECT enabled, priority FROM adapters WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(r.unwrap_or((true, 0)))
+    }
+
+    pub async fn set_adapter_config(&self, id: &str, enabled: bool, priority: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO adapters(id, enabled, priority) VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, priority = excluded.priority",
+        )
+        .bind(id)
+        .bind(enabled)
+        .bind(priority)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ muxes & services
+
+    pub async fn muxes(&self) -> Result<Vec<Mux>> {
+        Ok(sqlx::query_as("SELECT * FROM muxes ORDER BY frequency_hz")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn mux(&self, id: i64) -> Result<Option<Mux>> {
+        Ok(sqlx::query_as("SELECT * FROM muxes WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn upsert_mux(&self, p: &TuneParams) -> Result<i64> {
+        let medium = medium_of(p);
+        sqlx::query(
+            "INSERT INTO muxes(delsys, medium, frequency_hz, bandwidth_hz, plp_id, symbol_rate, modulation) VALUES(?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(medium, frequency_hz) DO UPDATE SET delsys = excluded.delsys, bandwidth_hz = excluded.bandwidth_hz,
+               plp_id = excluded.plp_id, symbol_rate = excluded.symbol_rate, modulation = excluded.modulation",
+        )
+        .bind(p.delsys.as_str())
+        .bind(medium)
+        .bind(p.frequency_hz as i64)
+        .bind(p.bandwidth_hz as i64)
+        .bind(p.plp_id.map(|x| x as i64))
+        .bind(p.symbol_rate.map(|x| x as i64))
+        .bind(&p.modulation)
+        .execute(&self.pool)
+        .await?;
+        Ok(
+            sqlx::query_scalar("SELECT id FROM muxes WHERE medium = ? AND frequency_hz = ?")
+                .bind(medium)
+                .bind(p.frequency_hz as i64)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Whether a mux with this frequency (in the given medium) is already in the database.
+    pub async fn mux_exists(&self, p: &TuneParams) -> Result<bool> {
+        let n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM muxes WHERE medium = ? AND frequency_hz = ?")
+                .bind(medium_of(p))
+                .bind(p.frequency_hz as i64)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(n > 0)
+    }
+
+    pub async fn update_mux(&self, id: i64, p: &TuneParams, enabled: bool) -> Result<()> {
+        sqlx::query(
+            "UPDATE muxes SET delsys = ?, medium = ?, frequency_hz = ?, bandwidth_hz = ?, plp_id = ?, symbol_rate = ?, modulation = ?, enabled = ? WHERE id = ?",
+        )
+        .bind(p.delsys.as_str())
+        .bind(medium_of(p))
+        .bind(p.frequency_hz as i64)
+        .bind(p.bandwidth_hz as i64)
+        .bind(p.plp_id.map(|x| x as i64))
+        .bind(p.symbol_rate.map(|x| x as i64))
+        .bind(&p.modulation)
+        .bind(enabled)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_mux(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM muxes WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_mux_epg_time(&self, id: i64) -> Result<()> {
+        sqlx::query("UPDATE muxes SET last_epg = ? WHERE id = ?")
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Stores the elementary streams of one service (by row id) from the PMT its
+    /// stream filter saw – also covers services whose SID/mux row drifted.
+    pub async fn set_service_streams(
+        &self,
+        service_id: i64,
+        pmt: &crate::ts::tables::Pmt,
+    ) -> Result<bool> {
+        if pmt.streams.is_empty() {
+            return Ok(false);
+        }
+        let streams = serde_json::to_string(&pmt.streams)?;
+        let r = sqlx::query(
+            "UPDATE services SET streams = ?, pcr_pid = ?,
+               kind = CASE WHEN kind = 'other' AND ? THEN 'tv' ELSE kind END
+             WHERE id = ? AND (streams IS NOT ? OR pcr_pid IS NOT ?)",
+        )
+        .bind(&streams)
+        .bind(pmt.pcr_pid as i64)
+        .bind(pmt.streams.iter().any(|s| s.kind.is_video()))
+        .bind(service_id)
+        .bind(&streams)
+        .bind(pmt.pcr_pid as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    /// Updates a service's elementary streams from a PMT seen while streaming.
+    /// Returns true when something changed.
+    pub async fn update_service_pmt(
+        &self,
+        mux_id: i64,
+        pmt: &crate::ts::tables::Pmt,
+    ) -> Result<bool> {
+        if pmt.streams.is_empty() {
+            return Ok(false);
+        }
+        let streams = serde_json::to_string(&pmt.streams)?;
+        let r = sqlx::query(
+            "UPDATE services SET streams = ?, pcr_pid = ?,
+               kind = CASE WHEN kind = 'other' AND ? THEN 'tv' ELSE kind END
+             WHERE mux_id = ? AND sid = ? AND (streams IS NOT ? OR pcr_pid IS NOT ?)",
+        )
+        .bind(&streams)
+        .bind(pmt.pcr_pid as i64)
+        .bind(pmt.streams.iter().any(|s| s.kind.is_video()))
+        .bind(mux_id)
+        .bind(pmt.program as i64)
+        .bind(&streams)
+        .bind(pmt.pcr_pid as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    /// Stores a mux scan result. Returns the service ids.
+    pub async fn store_scan(&self, found: &FoundMux) -> Result<(i64, Vec<(i64, FoundService)>)> {
+        let mux_id = self.upsert_mux(&found.params).await?;
+        let n = now();
+        sqlx::query(
+            "UPDATE muxes SET onid = ?, ts_id = ?, network_name = ?, last_scan = ? WHERE id = ?",
+        )
+        .bind(found.onid as i64)
+        .bind(found.ts_id as i64)
+        .bind(&found.network_name)
+        .bind(n)
+        .bind(mux_id)
+        .execute(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for s in &found.services {
+            sqlx::query(
+                "INSERT INTO services(mux_id, sid, name, provider, service_type, kind, lcn, pmt_pid, pcr_pid, streams, scrambled, last_seen)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(mux_id, sid) DO UPDATE SET name = excluded.name, provider = excluded.provider,
+                   service_type = excluded.service_type, kind = excluded.kind, lcn = excluded.lcn, pmt_pid = excluded.pmt_pid,
+                   pcr_pid = excluded.pcr_pid,
+                   streams = CASE WHEN excluded.streams = '[]' THEN services.streams ELSE excluded.streams END, scrambled = excluded.scrambled, last_seen = excluded.last_seen",
+            )
+            .bind(mux_id)
+            .bind(s.sid as i64)
+            .bind(&s.name)
+            .bind(&s.provider)
+            .bind(s.service_type as i64)
+            .bind(&s.kind)
+            .bind(s.lcn.map(|x| x as i64))
+            .bind(s.pmt_pid as i64)
+            .bind(s.pcr_pid as i64)
+            .bind(serde_json::to_string(&s.streams)?)
+            .bind(s.scrambled)
+            .bind(n)
+            .execute(&self.pool)
+            .await?;
+            let id: i64 =
+                sqlx::query_scalar("SELECT id FROM services WHERE mux_id = ? AND sid = ?")
+                    .bind(mux_id)
+                    .bind(s.sid as i64)
+                    .fetch_one(&self.pool)
+                    .await?;
+            out.push((id, s.clone()));
+        }
+        Ok((mux_id, out))
+    }
+
+    pub async fn services(&self, mux_id: Option<i64>) -> Result<Vec<Service>> {
+        Ok(match mux_id {
+            Some(m) => {
+                sqlx::query_as(
+                    "SELECT * FROM services WHERE mux_id = ? ORDER BY COALESCE(lcn, 9999), name",
+                )
+                .bind(m)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as("SELECT * FROM services ORDER BY COALESCE(lcn, 9999), name")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        })
+    }
+
+    pub async fn service(&self, id: i64) -> Result<Option<Service>> {
+        Ok(sqlx::query_as("SELECT * FROM services WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// (onid, ts_id, sid) -> channels mapping, for storing EPG from EIT.
+    pub async fn service_channel_map(&self) -> Result<Vec<(i64, i64, i64, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT COALESCE(m.onid, 0), COALESCE(m.ts_id, 0), s.sid, c.id FROM channels c
+             JOIN services s ON s.id = c.service_id JOIN muxes m ON m.id = s.mux_id",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    // ------------------------------------------------------------ channels
+
+    pub async fn channels(&self) -> Result<Vec<Channel>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM channels ORDER BY number, name")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn channel(&self, id: i64) -> Result<Option<Channel>> {
+        Ok(sqlx::query_as("SELECT * FROM channels WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn channel_by_share(&self, token: &str) -> Result<Option<Channel>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM channels WHERE share_token = ? AND share_enabled = 1")
+                .bind(token)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn channel_for_service(&self, service_id: i64) -> Result<Option<Channel>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM channels WHERE service_id = ? LIMIT 1")
+                .bind(service_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn next_channel_number(&self) -> Result<i64> {
+        let n: Option<i64> = sqlx::query_scalar("SELECT MAX(number) FROM channels")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(n.unwrap_or(0) + 1)
+    }
+
+    pub async fn create_channel(
+        &self,
+        number: i64,
+        name: &str,
+        service_id: Option<i64>,
+        grp: &str,
+    ) -> Result<i64> {
+        let r = sqlx::query(
+            "INSERT INTO channels(number, name, service_id, grp, created_at) VALUES(?, ?, ?, ?, ?)",
+        )
+        .bind(number)
+        .bind(name)
+        .bind(service_id)
+        .bind(grp)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.last_insert_rowid())
+    }
+
+    pub async fn update_channel(&self, c: &Channel) -> Result<()> {
+        sqlx::query(
+            "UPDATE channels SET number = ?, name = ?, service_id = ?, enabled = ?, grp = ?, icon = ?, epg_id = ?, share_token = ?, share_enabled = ? WHERE id = ?",
+        )
+        .bind(c.number)
+        .bind(&c.name)
+        .bind(c.service_id)
+        .bind(c.enabled)
+        .bind(&c.grp)
+        .bind(&c.icon)
+        .bind(&c.epg_id)
+        .bind(&c.share_token)
+        .bind(c.share_enabled)
+        .bind(c.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_channel(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM channels WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Numbers channels in the given order (1..n), the rest after them.
+    pub async fn reorder_channels(&self, ids: &[i64]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let all: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels ORDER BY number, name")
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut order: Vec<i64> = ids.iter().copied().filter(|i| all.contains(i)).collect();
+        for id in all {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        for (i, id) in order.iter().enumerate() {
+            sqlx::query("UPDATE channels SET number = ? WHERE id = ?")
+                .bind(i as i64 + 1)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ EPG
+
+    /// Stores EPG. `ota = true` does not overwrite XMLTV data.
+    pub async fn upsert_epg(&self, events: &[NewEpg], source: &str) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        let mut n = 0;
+        for e in events {
+            let q = if source == "ota" {
+                "INSERT INTO epg_events(channel_id, start, stop, title, summary, description, genre, rating, source)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(channel_id, start) DO UPDATE SET stop = excluded.stop, title = excluded.title,
+                   summary = excluded.summary, description = CASE WHEN excluded.description != '' THEN excluded.description ELSE epg_events.description END,
+                   genre = excluded.genre, rating = excluded.rating
+                 WHERE epg_events.source = 'ota'"
+            } else {
+                "INSERT INTO epg_events(channel_id, start, stop, title, summary, description, genre, rating, source)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(channel_id, start) DO UPDATE SET stop = excluded.stop, title = excluded.title,
+                   summary = excluded.summary, description = excluded.description, genre = excluded.genre,
+                   rating = excluded.rating, source = excluded.source"
+            };
+            // remove overlapping events (schedule change)
+            sqlx::query("DELETE FROM epg_events WHERE channel_id = ? AND start < ? AND stop > ? AND start != ? AND (source = ? OR ? = 'xmltv')")
+                .bind(e.channel_id)
+                .bind(e.stop)
+                .bind(e.start)
+                .bind(e.start)
+                .bind(source)
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+            let r = sqlx::query(q)
+                .bind(e.channel_id)
+                .bind(e.start)
+                .bind(e.stop)
+                .bind(&e.title)
+                .bind(&e.summary)
+                .bind(&e.description)
+                .bind(&e.genre)
+                .bind(e.rating)
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+            n += r.rows_affected() as usize;
+        }
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    pub async fn epg_range(
+        &self,
+        channel_id: Option<i64>,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<EpgEvent>> {
+        Ok(match channel_id {
+            Some(c) => sqlx::query_as("SELECT * FROM epg_events WHERE channel_id = ? AND stop > ? AND start < ? ORDER BY start")
+                .bind(c)
+                .bind(from)
+                .bind(to)
+                .fetch_all(&self.pool)
+                .await?,
+            None => sqlx::query_as("SELECT * FROM epg_events WHERE stop > ? AND start < ? ORDER BY channel_id, start")
+                .bind(from)
+                .bind(to)
+                .fetch_all(&self.pool)
+                .await?,
+        })
+    }
+
+    pub async fn epg_event(&self, id: i64) -> Result<Option<EpgEvent>> {
+        Ok(sqlx::query_as("SELECT * FROM epg_events WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn epg_count(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COUNT(*) FROM epg_events WHERE stop > ?")
+                .bind(now())
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn epg_cleanup(&self, keep_past_secs: i64) -> Result<u64> {
+        Ok(sqlx::query("DELETE FROM epg_events WHERE stop < ?")
+            .bind(now() - keep_past_secs)
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
+    }
+
+    // ------------------------------------------------------------ recordings
+
+    pub async fn recordings(&self) -> Result<Vec<Recording>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM recordings ORDER BY start DESC")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn recording(&self, id: i64) -> Result<Option<Recording>> {
+        Ok(sqlx::query_as("SELECT * FROM recordings WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn recordings_by_status(&self, status: &str) -> Result<Vec<Recording>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM recordings WHERE status = ? ORDER BY start")
+                .bind(status)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_recording(
+        &self,
+        channel: &Channel,
+        title: &str,
+        description: &str,
+        start: i64,
+        stop: i64,
+        pre: i64,
+        post: i64,
+    ) -> Result<i64> {
+        let r = sqlx::query(
+            "INSERT INTO recordings(channel_id, channel_name, title, description, start, stop, pre_padding, post_padding, status, created_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)",
+        )
+        .bind(channel.id)
+        .bind(&channel.name)
+        .bind(title)
+        .bind(description)
+        .bind(start)
+        .bind(stop)
+        .bind(pre)
+        .bind(post)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.last_insert_rowid())
+    }
+
+    pub async fn set_recording_status(&self, id: i64, status: &str, error: &str) -> Result<()> {
+        sqlx::query("UPDATE recordings SET status = ?, error = ? WHERE id = ?")
+            .bind(status)
+            .bind(error)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_recording_file(
+        &self,
+        id: i64,
+        file: &str,
+        size: i64,
+        duration: f64,
+    ) -> Result<()> {
+        sqlx::query("UPDATE recordings SET file = ?, size = ?, duration = ? WHERE id = ?")
+            .bind(file)
+            .bind(size)
+            .bind(duration)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_recording_times(
+        &self,
+        id: i64,
+        title: &str,
+        start: i64,
+        stop: i64,
+    ) -> Result<()> {
+        sqlx::query("UPDATE recordings SET title = ?, start = ?, stop = ? WHERE id = ?")
+            .bind(title)
+            .bind(start)
+            .bind(stop)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_recording(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM recordings WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn recording_exists(&self, channel_id: i64, start: i64) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM recordings WHERE channel_id = ? AND start = ?",
+        )
+        .bind(channel_id)
+        .bind(start)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
+    }
+
+    pub async fn set_recording_autorec(&self, id: i64, autorec_id: i64) -> Result<()> {
+        sqlx::query("UPDATE recordings SET autorec_id = ? WHERE id = ?")
+            .bind(autorec_id)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ autorec
+
+    pub async fn autorecs(&self) -> Result<Vec<AutoRec>> {
+        Ok(sqlx::query_as("SELECT * FROM autorec ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn create_autorec(
+        &self,
+        name: &str,
+        pattern: &str,
+        channel_id: Option<i64>,
+        enabled: bool,
+    ) -> Result<i64> {
+        let r = sqlx::query("INSERT INTO autorec(name, pattern, channel_id, enabled, created_at) VALUES(?, ?, ?, ?, ?)")
+            .bind(name)
+            .bind(pattern)
+            .bind(channel_id)
+            .bind(enabled)
+            .bind(now())
+            .execute(&self.pool)
+            .await?;
+        Ok(r.last_insert_rowid())
+    }
+
+    pub async fn update_autorec(
+        &self,
+        id: i64,
+        name: &str,
+        pattern: &str,
+        channel_id: Option<i64>,
+        enabled: bool,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE autorec SET name = ?, pattern = ?, channel_id = ?, enabled = ? WHERE id = ?",
+        )
+        .bind(name)
+        .bind(pattern)
+        .bind(channel_id)
+        .bind(enabled)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_autorec(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM autorec WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ tokens
+
+    pub async fn tokens(&self) -> Result<Vec<AccessToken>> {
+        Ok(sqlx::query_as("SELECT * FROM access_tokens ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn token_by_value(&self, token: &str) -> Result<Option<AccessToken>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM access_tokens WHERE token = ? AND enabled = 1")
+                .bind(token)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn create_token(&self, name: &str, token: &str, cidrs: &str) -> Result<i64> {
+        let r = sqlx::query(
+            "INSERT INTO access_tokens(name, token, allow_cidrs, created_at) VALUES(?, ?, ?, ?)",
+        )
+        .bind(name)
+        .bind(token)
+        .bind(cidrs)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.last_insert_rowid())
+    }
+
+    pub async fn update_token(
+        &self,
+        id: i64,
+        name: &str,
+        cidrs: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        sqlx::query("UPDATE access_tokens SET name = ?, allow_cidrs = ?, enabled = ? WHERE id = ?")
+            .bind(name)
+            .bind(cidrs)
+            .bind(enabled)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn touch_token(&self, id: i64) -> Result<()> {
+        sqlx::query("UPDATE access_tokens SET last_used = ? WHERE id = ?")
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_token(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM access_tokens WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
