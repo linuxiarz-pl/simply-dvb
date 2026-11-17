@@ -59,7 +59,15 @@ pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<(i64, Vec
         if out.is_empty() {
             continue;
         }
-        match state.db.upsert_epg(&out, "ota").await {
+        let began = Instant::now();
+        let res = state.db.upsert_epg(&out, "ota").await;
+        let ms = began.elapsed().as_millis();
+        if ms > 300 {
+            tracing::warn!("storing {} EPG events took {ms} ms", out.len());
+        } else {
+            tracing::debug!("stored {} EPG events ({ms} ms)", out.len());
+        }
+        match res {
             Ok(n) => state.epg_status.lock().unwrap().ota_events_written += n as u64,
             Err(e) => tracing::warn!("storing EPG: {e:#}"),
         }

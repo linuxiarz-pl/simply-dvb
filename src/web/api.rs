@@ -445,6 +445,161 @@ pub async fn signal_hold(
     ok()
 }
 
+#[derive(Deserialize)]
+pub struct PairStartReq {
+    #[serde(default)]
+    device: String,
+}
+
+/// TV app: starts a pairing request (no login; the code is confirmed in the panel).
+pub async fn pair_start(
+    AxState(state): AxState<State>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(r): Json<PairStartReq>,
+) -> ApiResult<Value> {
+    let ip = auth::client_ip(&state, peer, &headers).to_string();
+    let p = crate::pairing::start(&r.device, &ip).ok_or_else(|| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pairing requests – try again in a few minutes".into(),
+        )
+    })?;
+    // panel link for the QR code: the host the TV used, on the panel port
+    let hv = |n: &str| {
+        headers
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+    };
+    let url = match hv("x-forwarded-host") {
+        Some(h) if !h.is_empty() => format!(
+            "{}://{h}/#/pair/{}",
+            hv("x-forwarded-proto").unwrap_or_else(|| "https".into()),
+            p.code
+        ),
+        _ => {
+            let host = hv("host").unwrap_or_else(|| "localhost".into());
+            let name = match host.rfind(':') {
+                Some(i) if !host.ends_with(']') => host[..i].to_string(),
+                _ => host,
+            };
+            format!("http://{name}:{}/#/pair/{}", state.opts.panel_port, p.code)
+        }
+    };
+    tracing::info!(target: "access", "pairing request {} from {ip} ({})", p.code, p.device);
+    Ok(Json(json!({
+        "code": p.code,
+        "secret": p.secret,
+        "expires_in": crate::pairing::TTL.as_secs(),
+        "url": url,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct PairPollQuery {
+    secret: String,
+}
+
+/// TV app: waits for the confirmation; returns the access token once.
+pub async fn pair_poll(
+    AxState(state): AxState<State>,
+    Query(q): Query<PairPollQuery>,
+) -> ApiResult<Value> {
+    use crate::pairing::Poll;
+    match crate::pairing::poll(&q.secret) {
+        Poll::Unknown => Err(ApiError(
+            StatusCode::GONE,
+            "pairing request expired or unknown".into(),
+        )),
+        Poll::Pending => Ok(Json(json!({"status": "pending"}))),
+        Poll::Done { token, name } => Ok(Json(json!({
+            "status": "ok",
+            "token": token,
+            "name": name,
+            "server_name": state.settings().server_name,
+            "htsp_port": state.opts.htsp_port,
+            "http_port": state.opts.stream_port.unwrap_or(state.opts.panel_port),
+        }))),
+    }
+}
+
+/// Panel: what is waiting under a code (after scanning the QR code).
+pub async fn pair_info(
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    Path(code): Path<String>,
+) -> ApiResult<Value> {
+    require_admin(&u)?;
+    let p = crate::pairing::get(&code).ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "pairing code expired or unknown".into(),
+        )
+    })?;
+    Ok(Json(json!({
+        "code": p.code,
+        "device": p.device,
+        "ip": p.ip,
+        "created": p.created_unix,
+        "confirmed": p.token.is_some(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct PairConfirmReq {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    allow_cidrs: String,
+}
+
+/// Panel: confirms a pairing – creates an access token for the device.
+pub async fn pair_confirm(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+    Path(code): Path<String>,
+    Json(r): Json<PairConfirmReq>,
+) -> ApiResult<Value> {
+    require_admin(&u)?;
+    let p = crate::pairing::get(&code).ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "pairing code expired or unknown".into(),
+        )
+    })?;
+    if p.token.is_some() {
+        return Err(ApiError::bad("this device is already paired"));
+    }
+    resolve_now(&parse_cidrs(&r.allow_cidrs).map_err(ApiError::bad)?).await;
+    let mut name = r.name.trim().to_string();
+    if name.is_empty() {
+        name = p.device.clone();
+    }
+    // token names are shown in lists – keep them unique
+    let existing: Vec<String> = state
+        .db
+        .tokens()
+        .await?
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    let base = name.clone();
+    let mut n = 2;
+    while existing.contains(&name) {
+        name = format!("{base} ({n})");
+        n += 1;
+    }
+    let token = auth::random_token(24);
+    state
+        .db
+        .create_token(&name, &token, r.allow_cidrs.trim())
+        .await?;
+    crate::pairing::confirm(&code, token, name.clone());
+    state.acl_refresh.notify_one();
+    tracing::info!(target: "access", "{} paired device {} as token \"{name}\"", u.username, p.device);
+    Ok(Json(json!({"ok": true, "name": name})))
+}
+
 fn prefs_key(user_id: i64) -> String {
     format!("prefs:user:{user_id}")
 }
@@ -1506,6 +1661,8 @@ pub async fn recording_update(
         .db
         .update_recording_times(id, &r.title, r.start, r.stop)
         .await?;
+    // the scheduler sleeps until the next start: a start moved earlier must wake it
+    state.rec_wakeup.notify_one();
     ok()
 }
 
@@ -1826,7 +1983,7 @@ pub async fn autorec_create(
         .db
         .create_autorec(&r.name(), r.pattern.trim(), r.channel_id, r.enabled)
         .await?;
-    let created = crate::recorder::run_autorec(&state).await?;
+    let (created, _) = crate::recorder::run_autorec(&state).await?;
     Ok(Json(json!({"ok": true, "id": id, "scheduled": created})))
 }
 
@@ -1840,7 +1997,7 @@ pub async fn autorec_update(
         .db
         .update_autorec(id, &r.name(), r.pattern.trim(), r.channel_id, r.enabled)
         .await?;
-    let created = crate::recorder::run_autorec(&state).await?;
+    let (created, _) = crate::recorder::run_autorec(&state).await?;
     Ok(Json(json!({"ok": true, "scheduled": created})))
 }
 

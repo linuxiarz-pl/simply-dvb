@@ -97,6 +97,11 @@ impl Stats {
         }
     }
 
+    /// The newest system sample (CPU, memory, temperature …), if the sampler has run.
+    pub fn latest(&self) -> Option<Sample> {
+        self.inner.lock().unwrap().samples.back().cloned()
+    }
+
     fn push(&self, s: Sample, tuners: Vec<(String, TunerSample)>) {
         let mut g = self.inner.lock().unwrap();
         g.samples.push_back(s);
@@ -213,7 +218,12 @@ pub async fn sampler_task(state: State) {
         let dt = prev_t.elapsed().as_secs_f64().max(0.001);
         prev_t = std::time::Instant::now();
 
+        let began = std::time::Instant::now();
         probe.refresh();
+        let took = began.elapsed().as_millis();
+        if took > 200 {
+            tracing::warn!("reading system metrics took {took} ms");
+        }
         let proto = state.clients.by_protocol();
         let out_ts_bps = smooth(
             &mut proto_win[0],

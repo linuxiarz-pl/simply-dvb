@@ -162,6 +162,7 @@ async fn run() -> Result<()> {
         virtual_dirs: cli.virtual_dirs.clone(),
         stream_port: None,
         htsp_port: None,
+        panel_port: 9980,
     };
     let default_listen =
         std::env::var("SIMPLY_DVB_LISTEN").unwrap_or_else(|_| "0.0.0.0:9980".into());
@@ -210,6 +211,7 @@ async fn run() -> Result<()> {
             let htsp = optional(&htsp_listen, "htsp-listen")?;
             opts.stream_port = stream.map(|a| a.port());
             opts.htsp_port = htsp.map(|a| a.port());
+            opts.panel_port = listen.port();
             serve(opts, listen, stream, htsp).await
         }
         Cmd::Db {
@@ -491,6 +493,10 @@ async fn serve(
     tokio::spawn(epg::grabber_task(state.clone()));
     tokio::spawn(epg::xmltv_task(state.clone()));
     tokio::spawn(recorder::scheduler_task(state.clone()));
+    tokio::spawn(simply_dvb::db::watch_changes(
+        state.db.clone(),
+        state.db_changed.clone(),
+    ));
     tokio::spawn(simply_dvb::stats::sampler_task(state.clone()));
     tokio::spawn(simply_dvb::scanjob::idle_scan_task(state.clone()));
     tokio::spawn(simply_dvb::acl::resolver_task(state.clone()));

@@ -11,6 +11,7 @@ pub mod htsp;
 pub mod icons;
 pub mod logbuf;
 pub mod m3u;
+pub mod pairing;
 pub mod pipeline;
 pub mod recorder;
 pub mod scanjob;

@@ -6,7 +6,7 @@ use crate::ts::tables::PmtStream;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{ConnectOptions, FromRow, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -25,6 +25,65 @@ pub fn now() -> i64 {
 #[derive(Clone)]
 pub struct Db {
     pub pool: SqlitePool,
+}
+
+/// Reports committed database changes: `PRAGMA data_version` on a separate connection
+/// changes whenever another connection commits, whatever was written. Lets consumers
+/// (HTSP async metadata) sleep while nothing changes instead of re-reading on a timer.
+pub async fn watch_changes(db: Db, tx: tokio::sync::watch::Sender<u64>) {
+    use sqlx::Connection;
+    let opts = db.pool.connect_options();
+    loop {
+        let mut conn = match opts.connect().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("database change watch: {e:#}");
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                continue;
+            }
+        };
+        let mut last: Option<i64> = None;
+        loop {
+            // In WAL mode the connection only notices other commits when it starts a
+            // read, so read something tiny first.
+            let probe = async {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sqlite_schema WHERE 0")
+                    .fetch_one(&mut conn)
+                    .await?;
+                sqlx::query_scalar::<_, i64>("PRAGMA data_version")
+                    .fetch_one(&mut conn)
+                    .await
+            };
+            match probe.await {
+                Ok(v) => {
+                    if last.is_some_and(|l| l != v) {
+                        tracing::debug!("database changed (data_version {v})");
+                        tx.send_modify(|n| *n += 1);
+                    }
+                    last = Some(v);
+                }
+                Err(_) => {
+                    // reconnect; report a change to be safe
+                    tx.send_modify(|n| *n += 1);
+                    let _ = conn.close().await;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
+}
+
+/// Bumped whenever programme data changes, so EPG consumers (HTSP clients) only rebuild
+/// their view when there is something new.
+static EPG_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn epg_version() -> u64 {
+    EPG_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn epg_changed() {
+    EPG_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -228,7 +287,13 @@ impl Db {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .busy_timeout(std::time::Duration::from_secs(10));
+            .busy_timeout(std::time::Duration::from_secs(10))
+            // diagnostics: statements that keep the database busy show up in the log
+            .log_statements(log::LevelFilter::Trace)
+            .log_slow_statements(
+                log::LevelFilter::Warn,
+                std::time::Duration::from_millis(250),
+            );
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(opts)
@@ -956,7 +1021,22 @@ impl Db {
             n += r.rows_affected() as usize;
         }
         tx.commit().await?;
+        if n > 0 {
+            epg_changed();
+        }
         Ok(n)
+    }
+
+    /// (event id, channel id, start, stop) of programmes overlapping `from..to` – just
+    /// what is needed to find each channel's current and next programme.
+    pub async fn epg_slots(&self, from: i64, to: i64) -> Result<Vec<(i64, i64, i64, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT id, channel_id, start, stop FROM epg_events WHERE stop > ? AND start < ? ORDER BY channel_id, start",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn epg_range(
@@ -996,12 +1076,50 @@ impl Db {
         )
     }
 
+    /// Removes finished programmes (older than `keep_past_secs`), programmes of channels
+    /// that no longer exist and ones absurdly far in the future, then lets SQLite tidy up
+    /// its statistics and give free pages back – the database never needs manual care.
     pub async fn epg_cleanup(&self, keep_past_secs: i64) -> Result<u64> {
-        Ok(sqlx::query("DELETE FROM epg_events WHERE stop < ?")
-            .bind(now() - keep_past_secs)
+        let n = now();
+        let mut removed = sqlx::query("DELETE FROM epg_events WHERE stop < ? OR start > ?")
+            .bind(n - keep_past_secs)
+            .bind(n + 60 * 86_400)
             .execute(&self.pool)
             .await?
-            .rows_affected())
+            .rows_affected();
+        removed +=
+            sqlx::query("DELETE FROM epg_events WHERE channel_id NOT IN (SELECT id FROM channels)")
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        if removed > 0 {
+            epg_changed();
+        }
+        let _ = sqlx::query("PRAGMA optimize").execute(&self.pool).await;
+        // compact when more than a quarter of the file is free pages (and > 8 MiB)
+        let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        let total: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        let page: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(4096);
+        if total > 0
+            && free * 4 > total
+            && free * page > (8 << 20)
+            && sqlx::query("VACUUM").execute(&self.pool).await.is_ok()
+        {
+            tracing::info!("database compacted ({} MiB freed)", (free * page) >> 20);
+        }
+        if removed > 0 {
+            tracing::debug!(target: "epg", "EPG cleanup: {removed} old programmes removed");
+        }
+        Ok(removed)
     }
 
     // ------------------------------------------------------------ recordings

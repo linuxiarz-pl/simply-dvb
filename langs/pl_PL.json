@@ -709,7 +709,27 @@
     "Monitoring (Prometheus)": "Monitoring (Prometheus)",
     "Open": "Otwórz",
     "Metrics for Prometheus/Grafana: tuners (signal, SNR, errors, bitrate), clients, traffic, recordings and the process. Add this address as a scrape target.": "Metryki dla Prometheus/Grafana: tunery (sygnał, SNR, błędy, przepływność), klienci, ruch, nagrania i proces. Dodaj ten adres jako cel zbierania (scrape target).",
-    "Browsers and apps signed in to the panel. Signing a device out ends its session immediately.": "Przeglądarki i aplikacje zalogowane do panelu. Wylogowanie urządzenia od razu kończy jego sesję."
+    "Browsers and apps signed in to the panel. Signing a device out ends its session immediately.": "Przeglądarki i aplikacje zalogowane do panelu. Wylogowanie urządzenia od razu kończy jego sesję.",
+    "background scan": "skan w tle",
+    "Background scan of saved muxes while the tuner is free – stops at once when someone watches.": "Skan zapisanych multipleksów w tle, gdy tuner jest wolny – przerywany natychmiast, gdy ktoś zaczyna oglądać.",
+    "Pair a TV": "Sparuj telewizor",
+    "The simply-tv app on the TV shows a QR code and a 6-character code. Confirming creates an access token for the TV – nothing has to be typed on the remote.": "Aplikacja simply-tv na telewizorze pokazuje kod QR i 6-znakowy kod. Zatwierdzenie tworzy token dostępu dla telewizora – nic nie trzeba wpisywać pilotem.",
+    "Code shown on the TV": "Kod widoczny na telewizorze",
+    "Continue": "Dalej",
+    "Only an administrator can pair devices.": "Tylko administrator może parować urządzenia.",
+    "This TV is already paired – it finishes the setup by itself.": "Ten telewizor jest już sparowany – sam dokończy konfigurację.",
+    "Code": "Kod",
+    "Token name": "Nazwa tokenu",
+    "Allowed from (optional)": "Dozwolony z (opcjonalnie)",
+    "Check that the code matches the one on the TV screen. The token can be disabled or deleted any time in Access.": "Sprawdź, czy kod zgadza się z tym na ekranie telewizora. Token możesz w każdej chwili wyłączyć lub usunąć w zakładce Dostęp.",
+    "Pair this TV": "Sparuj ten telewizor",
+    "Paired. The TV loads channels and the guide now – you can close this page.": "Sparowano. Telewizor wczytuje teraz kanały i program – możesz zamknąć tę stronę.",
+    "pairing code expired or unknown": "kod parowania wygasł lub jest nieznany",
+    "this device is already paired": "to urządzenie jest już sparowane",
+    "Driver timing": "Czasy sterownika",
+    "stats": "statystyki",
+    "max gap": "maks. przerwa",
+    "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter.": "Czas ostatniego odczytu statystyk sygnału z demodulatora i najdłuższa przerwa między odczytami strumienia. Wysokie wartości wskazują na wolny sterownik (I2C) i mogą powodować przycinanie obrazu."
   },
   "patterns": [
     {

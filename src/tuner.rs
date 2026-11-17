@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -48,6 +48,10 @@ pub struct Active {
     wanted_ver: AtomicU64,
     /// Whether the source is currently limited to a PID list.
     pub filtered: AtomicBool,
+    /// How long the last signal statistics read from the demodulator took (ms).
+    status_ms: AtomicU64,
+    /// Longest pause between two reads of the DVR device in the last window (ms).
+    read_gap_ms: AtomicU64,
 }
 
 /// Transport stream health of the tuned multiplex (counted since tuning).
@@ -235,6 +239,8 @@ pub struct SlotStatus {
     pub delivery_systems: Vec<String>,
     pub enabled: bool,
     pub busy: bool,
+    /// Busy with a background (idle) scan that gives way to viewers.
+    pub idle_scan: bool,
     pub priority: u64,
     pub last_error: String,
     pub active: Option<ActiveStatus>,
@@ -255,6 +261,10 @@ pub struct ActiveStatus {
     pub tuned: Option<dvb::TunedInfo>,
     /// Only the PIDs clients need are read (bitrate and TS counters cover just those).
     pub pid_filtered: bool,
+    /// Duration of the last signal statistics read (ms) – slow demodulator I2C shows here.
+    pub status_ms: u64,
+    /// Longest pause between DVR reads in the last 2 s window (ms).
+    pub read_gap_ms: u64,
 }
 
 /// Channel for PMTs seen while streaming: (mux id, PMTs).
@@ -271,6 +281,16 @@ pub struct TunerManager {
     /// Receives the PMTs seen while streaming (mux id, PMTs) so service stream
     /// lists stay current even when a scan timed out before a PMT arrived.
     pub pmt_tx: Mutex<Option<PmtSender>>,
+    /// When tuner status was last requested (unix seconds); while nobody looks, the
+    /// demodulator statistics are read less often (each read costs I2C traffic).
+    stats_seen: Arc<AtomicI64>,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl TunerManager {
@@ -281,6 +301,7 @@ impl TunerManager {
             epg_tx,
             epg_enabled: AtomicBool::new(true),
             pid_filter: Arc::new(AtomicBool::new(true)),
+            stats_seen: Arc::new(AtomicI64::new(0)),
             linger: Mutex::new(Duration::from_secs(8)),
             pmt_tx: Mutex::new(None),
         })
@@ -324,6 +345,8 @@ impl TunerManager {
     }
 
     pub fn status(&self) -> Vec<SlotStatus> {
+        // someone is looking at the signal: read the demodulator statistics often
+        self.stats_seen.store(unix_now(), Ordering::Relaxed);
         self.slots
             .lock()
             .unwrap()
@@ -349,6 +372,8 @@ impl TunerManager {
                         ts: a.ts.lock().unwrap().clone(),
                         tuned: a.tuned.lock().unwrap().clone(),
                         pid_filtered: a.filtered.load(Ordering::Relaxed),
+                        status_ms: a.status_ms.load(Ordering::Relaxed),
+                        read_gap_ms: a.read_gap_ms.load(Ordering::Relaxed),
                     }
                 });
                 SlotStatus {
@@ -364,6 +389,8 @@ impl TunerManager {
                         .collect(),
                     enabled: s.enabled.load(Ordering::Relaxed),
                     busy: s.busy.load(Ordering::Relaxed),
+                    idle_scan: s.busy.load(Ordering::Relaxed)
+                        && s.idle_scan.load(Ordering::Relaxed),
                     priority: s.priority.load(Ordering::Relaxed),
                     last_error: s.last_error.lock().unwrap().clone(),
                     active,
@@ -501,35 +528,21 @@ impl TunerManager {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        let (active, slot_id) = {
-            let slots = self.slots.lock().unwrap();
-            // 1. already tuned
-            let mut found = None;
-            for s in slots.iter() {
-                let a = s.active.lock().unwrap();
-                if let Some(x) = a.as_ref() {
-                    if x.mux_id == mux.id
-                        && x.params == params
-                        && !x.is_stopped()
-                        && !matches!(&*x.state.borrow(), TuneState::Failed(_))
-                    {
-                        x.declare(id, pids.clone());
-                        x.subs.lock().unwrap().insert(id, prio);
-                        *x.idle_since.lock().unwrap() = None;
-                        found = Some((x.clone(), s.info.id.clone()));
-                        break;
-                    }
+        // While zapping, the previous channel's session may need a moment to release its
+        // tuner: a user request waits up to 3 s for one instead of failing at once.
+        let mut attempt = 0;
+        let (active, slot_id) = loop {
+            match self.attach(mux.id, &params, prio, id, &pids) {
+                Ok(x) => break x,
+                Err(e)
+                    if prio > Priority::Background
+                        && attempt < 30
+                        && e.to_string().starts_with("no free tuner") =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-            }
-            match found {
-                Some(f) => f,
-                None => {
-                    let slot = self.pick_slot(&slots, &params, prio)?;
-                    let active = self.start(&slot, mux.id, params.clone());
-                    active.declare(id, pids.clone());
-                    active.subs.lock().unwrap().insert(id, prio);
-                    (active, slot.info.id.clone())
-                }
+                Err(e) => return Err(e),
             }
         };
         let rx = active.tx.subscribe();
@@ -554,6 +567,38 @@ impl TunerManager {
             },
             _ => Err(anyhow!("tuning timed out")),
         }
+    }
+
+    /// Joins the multiplex if it is tuned already, or tunes a free adapter.
+    fn attach(
+        self: &Arc<Self>,
+        mux_id: i64,
+        params: &TuneParams,
+        prio: Priority,
+        id: u64,
+        pids: &Option<Vec<u16>>,
+    ) -> Result<(Arc<Active>, String)> {
+        let slots = self.slots.lock().unwrap();
+        for s in slots.iter() {
+            let a = s.active.lock().unwrap();
+            if let Some(x) = a.as_ref() {
+                if x.mux_id == mux_id
+                    && x.params == *params
+                    && !x.is_stopped()
+                    && !matches!(&*x.state.borrow(), TuneState::Failed(_))
+                {
+                    x.declare(id, pids.clone());
+                    x.subs.lock().unwrap().insert(id, prio);
+                    *x.idle_since.lock().unwrap() = None;
+                    return Ok((x.clone(), s.info.id.clone()));
+                }
+            }
+        }
+        let slot = self.pick_slot(&slots, params, prio)?;
+        let active = self.start(&slot, mux_id, params.clone());
+        active.declare(id, pids.clone());
+        active.subs.lock().unwrap().insert(id, prio);
+        Ok((active, slot.info.id.clone()))
     }
 
     /// Whether some adapter could take `params` right now without preempting a scan.
@@ -628,6 +673,8 @@ impl TunerManager {
             wanted: Mutex::new(HashMap::new()),
             wanted_ver: AtomicU64::new(0),
             filtered: AtomicBool::new(false),
+            status_ms: AtomicU64::new(0),
+            read_gap_ms: AtomicU64::new(0),
             bitrate: AtomicU64::new(0),
             started: Instant::now(),
             state: state_rx,
@@ -639,6 +686,7 @@ impl TunerManager {
         let epg_tx = self.epg_tx.clone();
         let collect_eit = self.epg_enabled.load(Ordering::Relaxed);
         let pid_filter = self.pid_filter.clone();
+        let stats_seen = self.stats_seen.clone();
         let pmt_tx = self.pmt_tx.lock().unwrap().clone();
         let slot2 = slot.clone();
         let handle = std::thread::Builder::new()
@@ -655,6 +703,7 @@ impl TunerManager {
                     pmt_tx,
                     collect_eit,
                     &pid_filter,
+                    &stats_seen,
                 );
                 if let Err(e) = r {
                     let msg = format!("{e:#}");
@@ -724,6 +773,7 @@ fn wanted_pids(a: &Active, pmts: &[u16]) -> Option<Vec<u16>> {
     Some(set.into_iter().collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reader_thread(
     info: &AdapterInfo,
     a: &Arc<Active>,
@@ -732,6 +782,7 @@ fn reader_thread(
     pmt_tx: Option<PmtSender>,
     collect_eit: bool,
     pid_filter: &AtomicBool,
+    stats_seen: &AtomicI64,
 ) -> Result<()> {
     let mut src = dvb::open(info)?;
     tracing::info!("{}: tuning {}", info.id, a.params.describe());
@@ -751,10 +802,20 @@ fn reader_thread(
     let mut si = SiCollector::new(collect_eit);
     let mut aligner = Aligner::new();
     let mut last_stat = Instant::now();
+    let mut last_si = Instant::now();
     let mut pmts_sent: std::collections::HashMap<u16, crate::ts::tables::Pmt> = Default::default();
     let mut bytes = 0u64;
+    let mut last_read = Instant::now();
+    let mut max_gap = Duration::ZERO;
+    let mut last_sig = Instant::now();
+    let mut slow_warned = 0u32;
     while !a.stop.load(Ordering::Relaxed) {
         let n = src.read(&mut buf)?;
+        let gap = last_read.elapsed();
+        last_read = Instant::now();
+        if gap > max_gap {
+            max_gap = gap;
+        }
         if n > 0 {
             bytes += n as u64;
             aligner.push(&buf[..n], |p| {
@@ -773,6 +834,7 @@ fn reader_thread(
             pmts.sort_unstable();
             if applied.as_ref() != Some(&(ver, pmts.clone(), on)) {
                 let list = if on { wanted_pids(a, &pmts) } else { None };
+                tracing::debug!("{}: PID filter {:?}", info.id, list);
                 let ok = src.set_pids(list.as_deref());
                 a.filtered.store(ok && list.is_some(), Ordering::Relaxed);
                 applied = Some((ver, pmts, on));
@@ -787,7 +849,28 @@ fn reader_thread(
             );
             bytes = 0;
             last_stat = Instant::now();
+            a.read_gap_ms
+                .store(max_gap.as_millis() as u64, Ordering::Relaxed);
+            max_gap = Duration::ZERO;
+            *a.ts.lock().unwrap() = ts.st.clone();
+        }
+        // Signal statistics: every 2 s while someone watches them (panel, TV app tuner
+        // card), otherwise every 10 s. On Si2168-class demodulators each read is a series
+        // of I2C commands that the kernel driver busy-waits on.
+        let since_sig = last_sig.elapsed();
+        if since_sig >= Duration::from_secs(2)
+            && (since_sig >= Duration::from_secs(10)
+                || unix_now() - stats_seen.load(Ordering::Relaxed) < 15)
+        {
+            last_sig = Instant::now();
+            let began = Instant::now();
             let mut sig = src.status();
+            let took = began.elapsed().as_millis() as u64;
+            a.status_ms.store(took, Ordering::Relaxed);
+            if took > 150 && slow_warned < 5 {
+                slow_warned += 1;
+                tracing::warn!("{}: reading signal statistics took {took} ms", info.id);
+            }
             sig.ber = match (
                 prev_sig.post_bit_errors,
                 sig.post_bit_errors,
@@ -801,7 +884,9 @@ fn reader_thread(
             };
             *a.signal.lock().unwrap() = sig.clone();
             prev_sig = sig;
-            *a.ts.lock().unwrap() = ts.st.clone();
+        }
+        if last_si.elapsed() >= Duration::from_secs(2) {
+            last_si = Instant::now();
             let items = si.take_epg();
             if !items.is_empty() {
                 let _ = epg_tx.send((a.mux_id, items));

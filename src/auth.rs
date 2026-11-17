@@ -194,7 +194,24 @@ async fn check_token(state: &State, t: &str, ip: IpAddr) -> Option<AccessToken> 
     if !ok {
         return None;
     }
-    let _ = state.db.touch_token(tok.id).await;
+    // "last used" is informational: write it at most once a minute per token
+    // (the TV app polls several endpoints every second)
+    let due = {
+        static SEEN: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<i64, Instant>>,
+        > = std::sync::OnceLock::new();
+        let mut m = SEEN.get_or_init(Default::default).lock().unwrap();
+        let due = m
+            .get(&tok.id)
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if due {
+            m.insert(tok.id, Instant::now());
+        }
+        due
+    };
+    if due {
+        let _ = state.db.touch_token(tok.id).await;
+    }
     Some(tok)
 }
 

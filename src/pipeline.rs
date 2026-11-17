@@ -237,6 +237,24 @@ pub fn shell_split(s: &str) -> Vec<String> {
     out
 }
 
+/// PAT, PMT, PCR and elementary streams of a service as last seen in its PMT – the same
+/// set (sorted) that [`ServiceFilter::wanted_pids`] produces from a matching PMT.
+fn initial_pids(svc: &crate::db::Service) -> Vec<u16> {
+    let pmt = svc.pmt_pid as u16;
+    let mut v = vec![0u16, pmt];
+    if let Ok(streams) = serde_json::from_str::<Vec<crate::ts::tables::PmtStream>>(&svc.streams) {
+        if !streams.is_empty() {
+            if (0..0x2000).contains(&svc.pcr_pid) {
+                v.push(svc.pcr_pid as u16);
+            }
+            v.extend(streams.iter().map(|s| s.pid));
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Opens the MPEG-TS stream of the selected channel.
 pub async fn open_service(
     state: &State,
@@ -258,10 +276,13 @@ pub async fn open_service(
     }
     let source = resolve(state, channel_id).await?;
     let pmt_pid = source.service.pmt_pid as u16;
-    // PAT + PMT until the PMT names the elementary streams (see `follow_pids`)
+    // Declare the PIDs known from the scan right away. Adding PIDs to a running demux
+    // filter later (once the PMT arrives) makes some tuner bridges drop a few packets,
+    // which showed up as dropped frames 2–3 s into playback. The PMT still corrects
+    // the list if the broadcaster changed it (see `PidFollower`).
     let mut sub = state
         .tuners
-        .subscribe_pids(&source.mux, prio, Some(vec![0, pmt_pid]))
+        .subscribe_pids(&source.mux, prio, Some(initial_pids(&source.service)))
         .await?;
     let adapter = sub.adapter.clone();
     let (tx, rx) = mpsc::channel::<Bytes>(512);

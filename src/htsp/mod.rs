@@ -272,7 +272,7 @@ impl Session {
             }
             "getChannel" => {
                 let id = m.get_i64("channelId").unwrap_or(0);
-                let snap = Snapshot::load(&st, None).await?;
+                let snap = Snapshot::load(&st).await?;
                 let c = snap
                     .channels
                     .iter()
@@ -734,10 +734,12 @@ struct Snapshot {
     channels: Vec<Channel>,
     services: HashMap<i64, crate::db::Service>,
     now_next: HashMap<i64, (Option<i64>, Option<i64>)>,
+    /// When the next programme starts or ends (a channel's current / next changes then).
+    next_change: Option<i64>,
 }
 
 impl Snapshot {
-    async fn load(st: &State, events: Option<&[EpgEvent]>) -> Result<Snapshot> {
+    async fn load(st: &State) -> Result<Snapshot> {
         let channels: Vec<Channel> = st
             .db
             .channels()
@@ -753,27 +755,23 @@ impl Snapshot {
             .map(|s| (s.id, s))
             .collect();
         let t = now();
-        let owned;
-        let evs = match events {
-            Some(e) => e,
-            None => {
-                owned = st.db.epg_range(None, t, t + 12 * 3600).await?;
-                &owned
-            }
-        };
         let mut now_next: HashMap<i64, (Option<i64>, Option<i64>)> = HashMap::new();
-        for e in evs {
-            let entry = now_next.entry(e.channel_id).or_default();
-            if e.start <= t && e.stop > t {
-                entry.0 = Some(e.id);
-            } else if e.start > t && entry.1.is_none() {
-                entry.1 = Some(e.id);
+        let mut next_change: Option<i64> = None;
+        for (id, channel_id, start, stop) in st.db.epg_slots(t, t + 12 * 3600).await? {
+            let edge = if start > t { start } else { stop };
+            next_change = Some(next_change.map_or(edge, |n| n.min(edge)));
+            let entry = now_next.entry(channel_id).or_default();
+            if start <= t && stop > t {
+                entry.0 = Some(id);
+            } else if start > t && entry.1.is_none() {
+                entry.1 = Some(id);
             }
         }
         Ok(Snapshot {
             channels,
             services,
             now_next,
+            next_change,
         })
     }
 
@@ -902,15 +900,18 @@ async fn metadata_task(
     let mut events = HashMap::new();
     let mut first = true;
     let mut last_epg = Instant::now() - Duration::from_secs(3600);
+    let mut epg_sent_ver = 0u64;
+    let mut changes = st.db_changed.subscribe();
     loop {
         let t = now();
-        let horizon = max_time.unwrap_or(t + 7 * 86400).min(t + 14 * 86400);
-        let evs = st
-            .db
-            .epg_range(None, t - 3600, horizon)
-            .await
-            .unwrap_or_default();
-        let Ok(snap) = Snapshot::load(&st, Some(&evs)).await else {
+        let built = Instant::now();
+        // Channels (with their current / next programme), tags and recordings are rebuilt
+        // and compared when the database changed (at most every 30 s), when a programme
+        // starts or ends, and at once after this client's own changes. That only needs the
+        // next few hours of the guide. The whole guide is re-read only when it changed (at
+        // most every 5 minutes) and hourly – with a client such as Kodi connected all the
+        // time, reading 14 days of EPG every 15 s showed up as regular CPU spikes.
+        let Ok(snap) = Snapshot::load(&st).await else {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
@@ -941,8 +942,21 @@ async fn metadata_task(
         {
             return;
         }
-        if epg && (first || last_epg.elapsed() >= Duration::from_secs(120)) {
+        let ver = crate::db::epg_version();
+        let since = last_epg.elapsed();
+        if epg
+            && (first
+                || (ver != epg_sent_ver && since >= Duration::from_secs(300))
+                || since >= Duration::from_secs(3600))
+        {
             last_epg = Instant::now();
+            epg_sent_ver = ver;
+            let horizon = max_time.unwrap_or(t + 7 * 86400).min(t + 14 * 86400);
+            let evs = st
+                .db
+                .epg_range(None, t - 3600, horizon)
+                .await
+                .unwrap_or_default();
             let enabled: std::collections::HashSet<i64> =
                 snap.channels.iter().map(|c| c.id).collect();
             let by_event: HashMap<(i64, i64), i64> = recs
@@ -979,9 +993,47 @@ async fn metadata_task(
                 return;
             }
         }
+        // Sleep until something can have changed. Changes made through this connection
+        // (recordings…) wake the loop at once.
+        const MIN_GAP: Duration = Duration::from_secs(30);
+        let mut wait = Duration::from_secs(1800);
+        if let Some(at) = snap.next_change {
+            wait = wait.min(Duration::from_secs((at - now()).max(1) as u64));
+        }
+        if epg && crate::db::epg_version() != epg_sent_ver {
+            // guide changed but was sent less than 5 minutes ago: send it when due
+            wait = wait.min(
+                Duration::from_secs(300)
+                    .saturating_sub(last_epg.elapsed())
+                    .max(Duration::from_secs(1)),
+            );
+        }
+        if epg {
+            // hourly full EPG refresh (programmes that ended drop out of the window)
+            wait = wait.min(
+                Duration::from_secs(3600)
+                    .saturating_sub(last_epg.elapsed())
+                    .max(Duration::from_secs(1)),
+            );
+        }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            _ = tokio::time::sleep(wait) => {}
             _ = refresh.notified() => {}
+            r = changes.changed() => {
+                if r.is_err() {
+                    // watcher gone: fall back to the plain timer
+                    tokio::time::sleep(MIN_GAP).await;
+                }
+                // database writes come in bursts (EPG from the air while watching):
+                // rebuild at most every 30 s, unless this client changed something
+                let since = built.elapsed();
+                if since < MIN_GAP {
+                    tokio::select! {
+                        _ = tokio::time::sleep(MIN_GAP - since) => {}
+                        _ = refresh.notified() => {}
+                    }
+                }
+            }
         }
     }
 }

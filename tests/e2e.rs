@@ -61,6 +61,7 @@ async fn setup() -> Env {
         virtual_dirs: vec![mux_dir.to_string_lossy().to_string()],
         stream_port: Some(9981),
         htsp_port: None,
+        panel_port: 9980,
     };
     let (state, epg_rx) = AppState::new(db, opts).await.unwrap();
     tokio::spawn(epg::writer_task(state.clone(), epg_rx));
@@ -687,7 +688,7 @@ async fn full_flow() {
         .any(|r| r["autorec_id"] == rule["id"] && r["status"] == "scheduled"));
     // running it again does not create duplicates
     let again = simply_dvb::recorder::run_autorec(&env.state).await.unwrap();
-    assert_eq!(again, 0);
+    assert_eq!(again.0, 0);
     json_of(
         &env.lan,
         Method::DELETE,

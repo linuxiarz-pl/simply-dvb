@@ -189,3 +189,10 @@ details.hw .kv { margin-top: 6px; }
 .topbar { padding-top: env(safe-area-inset-top); height: calc(42px + env(safe-area-inset-top)); }
 .sg-pick label { min-width: 0; max-width: 100%; }
 .sg-pick select { max-width: 100%; }
+/* buttons/links inside the player overlay must stay clickable (Play, Open in VLC) */
+.player .overlay .btn, .player .overlay a, .player .overlay button { pointer-events: auto; }
+
+/* TV pairing */
+.pair-box { max-width: 620px; }
+.pair-code { font: 600 28px var(--mono); letter-spacing: .3em; text-transform: uppercase; text-align: center; }
+.alert.ok-alert { border-color: var(--green); display: flex; align-items: center; gap: 8px; }

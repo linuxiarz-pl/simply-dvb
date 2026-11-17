@@ -24,11 +24,31 @@ pub struct HlsSession {
     pub done: AtomicBool,
     pub started: Instant,
     pub adapter: Mutex<String>,
+    /// Panel players watching (viewer id → last request). A session whose tracked viewers
+    /// all left ends right away instead of waiting for the idle timeout.
+    viewers: Mutex<HashMap<String, Instant>>,
 }
 
 impl HlsSession {
     pub fn touch(&self) {
         *self.last_access.lock().unwrap() = Instant::now();
+    }
+
+    pub fn see(&self, viewer: &str) {
+        self.viewers
+            .lock()
+            .unwrap()
+            .insert(viewer.to_string(), Instant::now());
+    }
+
+    /// Removes a viewer; true when it was the last one (the session can end now).
+    fn forget(&self, viewer: &str) -> bool {
+        let mut v = self.viewers.lock().unwrap();
+        v.remove(viewer).is_some() && v.is_empty()
+    }
+
+    fn expire(&self) {
+        *self.last_access.lock().unwrap() = Instant::now() - Duration::from_secs(86_400);
     }
 
     fn idle_for(&self) -> Duration {
@@ -128,12 +148,29 @@ impl HlsManager {
     }
 
     /// Returns an existing session or starts a new one.
-    pub fn get_or_start(&self, state: &State, channel_id: i64, profile: &str) -> Arc<HlsSession> {
+    pub fn get_or_start(
+        &self,
+        state: &State,
+        channel_id: i64,
+        profile: &str,
+        viewer: Option<&str>,
+    ) -> Arc<HlsSession> {
         let mut map = self.sessions.lock().unwrap();
         let key = (channel_id, profile.to_string());
+        if let Some(v) = viewer {
+            // the same player switched channel/profile: its other sessions end now
+            for (k, s) in map.iter() {
+                if *k != key && s.forget(v) {
+                    s.expire();
+                }
+            }
+        }
         if let Some(s) = map.get(&key) {
             if !s.done.load(Ordering::Relaxed) {
                 s.touch();
+                if let Some(v) = viewer {
+                    s.see(v);
+                }
                 return s.clone();
             }
         }
@@ -147,7 +184,11 @@ impl HlsManager {
             done: AtomicBool::new(false),
             started: Instant::now(),
             adapter: Mutex::new(String::new()),
+            viewers: Mutex::new(HashMap::new()),
         });
+        if let Some(v) = viewer {
+            sess.see(v);
+        }
         map.insert(key, sess.clone());
         let st = state.clone();
         let s2 = sess.clone();
@@ -160,6 +201,16 @@ impl HlsManager {
             s2.notify.notify_waiters();
         });
         sess
+    }
+
+    /// A player stopped: sessions it was the last viewer of end now.
+    pub fn leave(&self, viewer: &str) {
+        for s in self.sessions.lock().unwrap().values() {
+            if s.forget(viewer) {
+                s.expire();
+                tracing::debug!("HLS channel {}: last viewer left", s.channel_id);
+            }
+        }
     }
 
     pub fn reap(&self) {

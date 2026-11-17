@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -46,6 +46,13 @@ pub fn sanitize(s: &str) -> String {
 }
 
 /// Recording scheduler loop.
+///
+/// Sleeps until the next recording is due instead of polling: it wakes at the start
+/// (minus pre-padding) of the next scheduled recording, at once when recordings or rules
+/// change (`rec_wakeup`: panel, TV app, HTSP clients), and at least every 5 minutes as a
+/// safety net (clock changes, suspend). Recording rules run when the guide changed (at
+/// most once a minute, as before) and at least every 15 minutes, because the 48-hour
+/// look-ahead window moves with time.
 pub async fn scheduler_task(state: State) {
     // recordings interrupted by a restart
     if let Ok(list) = state.db.recordings_by_status("recording").await {
@@ -53,26 +60,70 @@ pub async fn scheduler_task(state: State) {
             let _ = state.db.set_recording_status(r.id, "scheduled", "").await;
         }
     }
-    let mut n: u64 = 0;
+    const RULES_MIN_GAP: Duration = Duration::from_secs(60);
+    const RULES_MAX_GAP: Duration = Duration::from_secs(15 * 60);
+    const SAFETY_WAKE: Duration = Duration::from_secs(300);
+    const RETENTION_EVERY: Duration = Duration::from_secs(3600);
+    let mut rules_ran: Option<Instant> = None;
+    let mut rules_epg = 0u64;
+    let mut rules_exist = true;
+    // first cleanup shortly after start, as before
+    let mut retention_ran = Instant::now() + Duration::from_secs(25) - RETENTION_EVERY;
+    let mut woken = false;
     loop {
-        if n % 12 == 0 {
-            if let Err(e) = run_autorec(&state).await {
-                tracing::warn!("recording rules: {e:#}");
+        let ver = crate::db::epg_version();
+        let rules_due = match rules_ran {
+            None => true,
+            Some(at) => {
+                woken
+                    || at.elapsed() >= RULES_MAX_GAP
+                    || (ver != rules_epg && at.elapsed() >= RULES_MIN_GAP)
             }
+        };
+        if rules_due {
+            match run_autorec(&state).await {
+                Ok((_, n)) => rules_exist = n > 0,
+                Err(e) => tracing::warn!("recording rules: {e:#}"),
+            }
+            rules_ran = Some(Instant::now());
+            rules_epg = ver;
         }
-        if n % 720 == 5 {
+        if retention_ran.elapsed() >= RETENTION_EVERY {
+            retention_ran = Instant::now();
             if let Err(e) = retention(&state).await {
                 tracing::warn!("recording cleanup: {e:#}");
             }
         }
-        if let Err(e) = tick(&state).await {
-            tracing::warn!("recording scheduler: {e:#}");
+        let next = match tick(&state).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("recording scheduler: {e:#}");
+                Some(now() + 5)
+            }
+        };
+        // how long to sleep
+        let mut wait = SAFETY_WAKE;
+        if let Some(at) = next {
+            wait = wait.min(Duration::from_secs((at - now()).max(1) as u64));
         }
-        n += 1;
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-            _ = state.rec_wakeup.notified() => {}
+        if rules_exist {
+            // pick up new guide data for the rules within a minute, like before
+            let since = rules_ran.map(|t| t.elapsed()).unwrap_or_default();
+            wait = wait.min(
+                RULES_MIN_GAP
+                    .saturating_sub(since)
+                    .max(Duration::from_secs(1)),
+            );
+            wait = wait.min(
+                RULES_MAX_GAP
+                    .saturating_sub(since)
+                    .max(Duration::from_secs(1)),
+            );
         }
+        woken = tokio::select! {
+            _ = tokio::time::sleep(wait) => false,
+            _ = state.rec_wakeup.notified() => true,
+        };
     }
 }
 
@@ -91,7 +142,12 @@ pub fn compile_pattern(p: &str) -> regex::Regex {
 }
 
 /// Series recording rules: schedules matching programmes within the next 48 h.
-pub async fn run_autorec(state: &State) -> Result<usize> {
+/// Applies the recording rules to the next 48 hours of the guide.
+/// Returns (recordings created, active rules).
+pub async fn run_autorec(state: &State) -> Result<(usize, usize)> {
+    // one run at a time (scheduler and "run now" in the panel), so no duplicates
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = RUNNING.lock().await;
     let rules: Vec<_> = state
         .db
         .autorecs()
@@ -100,12 +156,13 @@ pub async fn run_autorec(state: &State) -> Result<usize> {
         .filter(|r| r.enabled && !r.pattern.trim().is_empty())
         .collect();
     if rules.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let t = now();
     let events = state.db.epg_range(None, t, t + 48 * 3600).await?;
     let s = state.settings();
     let mut created = 0;
+    let rules_len = rules.len();
     for rule in rules {
         let re = compile_pattern(&rule.pattern);
         for e in events
@@ -143,7 +200,7 @@ pub async fn run_autorec(state: &State) -> Result<usize> {
             created += 1;
         }
     }
-    Ok(created)
+    Ok((created, rules_len))
 }
 
 /// Deletes old recordings (by age) and the oldest ones when space runs low.
@@ -209,11 +266,17 @@ pub fn free_space(path: &Path) -> Option<u64> {
     Some(st.f_bavail as u64 * st.f_frsize as u64)
 }
 
-async fn tick(state: &State) -> Result<()> {
+/// Starts the recordings that are due; returns when the next one is (unix seconds).
+async fn tick(state: &State) -> Result<Option<i64>> {
     let t = now();
+    let mut next: Option<i64> = None;
     for r in state.db.recordings_by_status("scheduled").await? {
         let begin = r.start - r.pre_padding;
         let end = r.stop + r.post_padding;
+        if t < begin {
+            next = Some(next.map_or(begin, |n| n.min(begin)));
+            continue;
+        }
         if t >= end {
             state
                 .db
@@ -249,7 +312,7 @@ async fn tick(state: &State) -> Result<()> {
             });
         }
     }
-    Ok(())
+    Ok(next)
 }
 
 /// Stops a running recording.

@@ -612,23 +612,76 @@ async fn status_inputs(
     body: Bytes,
 ) -> Response {
     let p = guard!(state, peer, headers, q, body);
+    // `?channel=<id>`: only the tuner currently carrying that channel's multiplex
+    // (used by the simply-tv player for its tuner overlay)
+    let mut only_mux: Option<i64> = None;
+    if let Some(id) = p.get("channel").and_then(|v| v.parse::<i64>().ok()) {
+        let sid = state
+            .db
+            .channel(id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|c| c.service_id);
+        if let Some(sid) = sid {
+            only_mux = state.db.service(sid).await.ok().flatten().map(|s| s.mux_id);
+        }
+        if only_mux.is_none() {
+            only_mux = Some(-1);
+        }
+    }
+    // host load for the player overlay (simply-tv draws a CPU sparkline)
+    let host = state.stats.latest();
+    let host_cpu = host.as_ref().and_then(|s| s.cpu);
+    let host_proc_cpu = host.as_ref().and_then(|s| s.proc_cpu);
+    let host_temp = host.as_ref().and_then(|s| s.temp);
     grid(
         state
             .tuners
             .status()
             .iter()
+            .filter(|t| match only_mux {
+                Some(m) => t.active.as_ref().is_some_and(|a| a.mux_id == m),
+                None => true,
+            })
             .map(|t| {
                 let a = t.active.as_ref();
+                let sig = a.map(|a| &a.signal);
+                let tuned = a.and_then(|a| a.tuned.as_ref());
                 json!({
                     "uuid": t.id, "input": t.name, "stream": a.map(|a| a.tuning.clone()).unwrap_or_default(),
                     "subs": a.map(|a| a.subscribers).unwrap_or(0),
                     "weight": 0,
-                    "signal": a.and_then(|a| a.signal.strength_pct).map(|v| (v * 655.35) as i64).unwrap_or(0),
+                    "signal": sig.and_then(|s| s.strength_pct).map(|v| (v * 655.35) as i64).unwrap_or(0),
                     "signal_scale": 2,
-                    "snr": a.and_then(|a| a.signal.snr_db).map(|v| (v * 1000.0) as i64).unwrap_or(0),
+                    "snr": sig.and_then(|s| s.snr_db).map(|v| (v * 1000.0) as i64).unwrap_or(0),
                     "snr_scale": 1,
-                    "unc": a.and_then(|a| a.signal.uncorrected).unwrap_or(0),
+                    "unc": sig.and_then(|s| s.uncorrected).unwrap_or(0),
                     "bps": a.map(|a| a.bitrate_bps).unwrap_or(0),
+                    "te": a.map(|a| a.ts.tei_errors).unwrap_or(0),
+                    "cc": a.map(|a| a.ts.cc_errors).unwrap_or(0),
+                    // simply-dvb extras (plain units)
+                    "adapter": t.id,
+                    "delivery_systems": t.delivery_systems,
+                    "driver": t.device.driver,
+                    "bus": t.device.bus,
+                    "locked": sig.map(|s| s.locked).unwrap_or(false),
+                    "strength_pct": sig.and_then(|s| s.strength_pct),
+                    "strength_dbm": sig.and_then(|s| s.strength_dbm),
+                    "snr_db": sig.and_then(|s| s.snr_db),
+                    "ber": sig.and_then(|s| s.ber),
+                    "modulation": tuned.and_then(|x| x.modulation.clone()),
+                    "code_rate": tuned.and_then(|x| x.code_rate.clone()),
+                    "guard_interval": tuned.and_then(|x| x.guard_interval.clone()),
+                    "transmission_mode": tuned.and_then(|x| x.transmission_mode.clone()),
+                    "pid_filtered": a.map(|a| a.pid_filtered).unwrap_or(false),
+                    "uptime": a.map(|a| a.uptime_secs).unwrap_or(0),
+                    "packets": a.map(|a| a.ts.packets).unwrap_or(0),
+                    "status_ms": a.map(|a| a.status_ms),
+                    "read_gap_ms": a.map(|a| a.read_gap_ms),
+                    "server_cpu": host_cpu,
+                    "server_proc_cpu": host_proc_cpu,
+                    "server_temp": host_temp,
                 })
             })
             .collect(),

@@ -709,7 +709,27 @@
     "Monitoring (Prometheus)": "Monitoring (Prometheus)",
     "Open": "Open",
     "Metrics for Prometheus/Grafana: tuners (signal, SNR, errors, bitrate), clients, traffic, recordings and the process. Add this address as a scrape target.": "Metrics for Prometheus/Grafana: tuners (signal, SNR, errors, bitrate), clients, traffic, recordings and the process. Add this address as a scrape target.",
-    "Browsers and apps signed in to the panel. Signing a device out ends its session immediately.": "Browsers and apps signed in to the panel. Signing a device out ends its session immediately."
+    "Browsers and apps signed in to the panel. Signing a device out ends its session immediately.": "Browsers and apps signed in to the panel. Signing a device out ends its session immediately.",
+    "background scan": "background scan",
+    "Background scan of saved muxes while the tuner is free – stops at once when someone watches.": "Background scan of saved muxes while the tuner is free – stops at once when someone watches.",
+    "Pair a TV": "Pair a TV",
+    "The simply-tv app on the TV shows a QR code and a 6-character code. Confirming creates an access token for the TV – nothing has to be typed on the remote.": "The simply-tv app on the TV shows a QR code and a 6-character code. Confirming creates an access token for the TV – nothing has to be typed on the remote.",
+    "Code shown on the TV": "Code shown on the TV",
+    "Continue": "Continue",
+    "Only an administrator can pair devices.": "Only an administrator can pair devices.",
+    "This TV is already paired – it finishes the setup by itself.": "This TV is already paired – it finishes the setup by itself.",
+    "Code": "Code",
+    "Token name": "Token name",
+    "Allowed from (optional)": "Allowed from (optional)",
+    "Check that the code matches the one on the TV screen. The token can be disabled or deleted any time in Access.": "Check that the code matches the one on the TV screen. The token can be disabled or deleted any time in Access.",
+    "Pair this TV": "Pair this TV",
+    "Paired. The TV loads channels and the guide now – you can close this page.": "Paired. The TV loads channels and the guide now – you can close this page.",
+    "pairing code expired or unknown": "pairing code expired or unknown",
+    "this device is already paired": "this device is already paired",
+    "Driver timing": "Driver timing",
+    "stats": "stats",
+    "max gap": "max gap",
+    "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter.": "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter."
   },
   "patterns": []
 }
