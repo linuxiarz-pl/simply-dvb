@@ -635,6 +635,18 @@ async fn status_inputs(
     let host_cpu = host.as_ref().and_then(|s| s.cpu);
     let host_proc_cpu = host.as_ref().and_then(|s| s.proc_cpu);
     let host_temp = host.as_ref().and_then(|s| s.temp);
+    // `?since=<unix s>`: the samples newer than that from the statistics history the
+    // server keeps anyway (every 2 s, 15 minutes) – the simply-tv tuner card draws its
+    // charts from it, so they show the last minutes at once instead of starting empty
+    let hist = p
+        .i64("since")
+        .map(|since| state.stats.history(since.max(crate::db::now() - 900)));
+    let host_hist: Option<Vec<Value>> = hist.as_ref().map(|h| {
+        h.samples
+            .iter()
+            .map(|s| json!([s.t, s.cpu, s.proc_cpu]))
+            .collect()
+    });
     grid(
         state
             .tuners
@@ -679,6 +691,17 @@ async fn status_inputs(
                     "packets": a.map(|a| a.ts.packets).unwrap_or(0),
                     "status_ms": a.map(|a| a.status_ms),
                     "read_gap_ms": a.map(|a| a.read_gap_ms),
+                    "history": hist.as_ref().map(|h| {
+                        h.tuners
+                            .get(&t.id)
+                            .map(|v| {
+                                v.iter()
+                                    .map(|x| json!([x.t, x.strength, x.snr, x.bitrate]))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    }),
+                    "host_history": host_hist,
                     "server_cpu": host_cpu,
                     "server_proc_cpu": host_proc_cpu,
                     "server_temp": host_temp,
