@@ -1869,9 +1869,23 @@ pub async fn token_update(
     Json(r): Json<TokenReq>,
 ) -> ApiResult<Value> {
     resolve_now(&parse_cidrs(&r.allow_cidrs).map_err(ApiError::bad)?).await;
+    let name = r.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad("enter a token name (e.g. Living room TV)"));
+    }
+    // names identify devices in lists: keep them unique
+    if state
+        .db
+        .tokens()
+        .await?
+        .iter()
+        .any(|t| t.id != id && t.name.eq_ignore_ascii_case(name))
+    {
+        return Err(ApiError::bad("another token already has this name"));
+    }
     state
         .db
-        .update_token(id, r.name.trim(), r.allow_cidrs.trim(), r.enabled)
+        .update_token(id, name, r.allow_cidrs.trim(), r.enabled)
         .await?;
     ok()
 }

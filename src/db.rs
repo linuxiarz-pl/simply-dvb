@@ -238,6 +238,9 @@ pub struct AccessToken {
     pub enabled: bool,
     pub created_at: i64,
     pub last_used: Option<i64>,
+    /// Address the token was last used from.
+    #[sqlx(default)]
+    pub last_ip: Option<String>,
 }
 
 /// A panel session (signed-in browser).
@@ -1351,9 +1354,10 @@ impl Db {
         Ok(())
     }
 
-    pub async fn touch_token(&self, id: i64) -> Result<()> {
-        sqlx::query("UPDATE access_tokens SET last_used = ? WHERE id = ?")
+    pub async fn touch_token(&self, id: i64, ip: &str) -> Result<()> {
+        sqlx::query("UPDATE access_tokens SET last_used = ?, last_ip = ? WHERE id = ?")
             .bind(now())
+            .bind(ip)
             .bind(id)
             .execute(&self.pool)
             .await?;

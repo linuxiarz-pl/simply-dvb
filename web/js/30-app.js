@@ -1451,11 +1451,26 @@
       if (!isAdmin()) { $('#tokens').innerHTML = '<div class="muted">Administrators only.</div>'; return; }
       api('GET', '/api/tokens').then(function (list) {
         $('#tokens').innerHTML = list.length ? '<table><thead><tr><th>Name</th><th>Networks</th><th>Last used</th><th>Active</th><th></th></tr></thead><tbody>' + list.map(function (t) {
-          return '<tr><td><b>' + esc(t.name) + '</b><div class="small mono muted">' + esc(t.token.slice(0, 6)) + '…</div></td><td class="small mono">' + esc(t.allow_cidrs || 'all') + '</td><td class="small mono">' + dt(t.last_used) + '</td>' +
+          return '<tr><td><b>' + esc(t.name) + '</b><div class="small mono muted">' + esc(t.token.slice(0, 6)) + '…</div></td><td class="small mono">' + esc(t.allow_cidrs || 'all') + '</td><td class="small mono">' + dt(t.last_used) + (t.last_ip ? '<div class="muted">' + esc(t.last_ip) + '</div>' : '') + '</td>' +
             '<td>' + sw(t.enabled, 'data-tok-en="' + t.id + '" data-tok=\'' + esc(JSON.stringify({ name: t.name, allow_cidrs: t.allow_cidrs })) + '\'') + '</td>' +
-            '<td class="actions-cell"><button class="btn small" data-tok-copy="' + esc(t.token) + '">Copy token</button> <button class="btn small danger" data-tok-del="' + t.id + '">Delete</button></td></tr>';
+            '<td class="actions-cell"><button class="btn small" data-tok-edit="' + t.id + '">Edit</button> <button class="btn small" data-tok-copy="' + esc(t.token) + '">Copy token</button> <button class="btn small danger" data-tok-del="' + t.id + '">Delete</button></td></tr>';
         }).join('') + '</tbody></table>' : '<div class="empty">No tokens.</div>';
         $$('[data-tok-copy]').forEach(function (b) { b.addEventListener('click', function () { copy(b.getAttribute('data-tok-copy')); }); });
+        $$('[data-tok-edit]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var t = list.filter(function (x) { return String(x.id) === b.getAttribute('data-tok-edit'); })[0];
+            if (!t) return;
+            var body = modal(T('Edit token'), '<div class="form-grid"><label class="full">' + esc(T('Name')) + '<input name="name"></label>' +
+              '<label class="full">' + esc(T('Allowed networks (optional)')) + '<input name="cidrs" placeholder="e.g. 83.1.2.3, 10.8.0.0/24, myhome.ddns.net"><span class="hint">' + esc(T('Where this token may be used from: networks, addresses or DDNS host names. Empty = from anywhere. The local network with token-free access stays open anyway.')) + '</span></label></div>' +
+              '<div class="modal-foot"><button class="btn primary" id="tok-upd">' + esc(T('Save')) + '</button></div>');
+            $('[name=name]', body).value = t.name;
+            $('[name=cidrs]', body).value = t.allow_cidrs || '';
+            $('#tok-upd', body).addEventListener('click', function () {
+              api('PUT', '/api/tokens/' + t.id, { name: $('[name=name]', body).value, allow_cidrs: $('[name=cidrs]', body).value, enabled: t.enabled })
+                .then(function () { closeModal(); toast(T('Token saved')); tokens(); links(); }).catch(fail);
+            });
+          });
+        });
         $$('[data-tok-del]').forEach(function (b) { b.addEventListener('click', function () { if (confirmBox('Delete the token? Devices using it will lose access.')) api('DELETE', '/api/tokens/' + b.getAttribute('data-tok-del')).then(function () { tokens(); links(); }).catch(fail); }); });
         $$('[data-tok-en]').forEach(function (i) {
           i.addEventListener('change', function () { var d = JSON.parse(i.getAttribute('data-tok')); d.enabled = i.checked; api('PUT', '/api/tokens/' + i.getAttribute('data-tok-en'), d).then(function () { tokens(); links(); }).catch(fail); });

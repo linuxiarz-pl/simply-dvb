@@ -729,7 +729,10 @@
     "Driver timing": "Driver timing",
     "stats": "stats",
     "max gap": "max gap",
-    "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter.": "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter."
+    "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter.": "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter.",
+    "Edit token": "Edit token",
+    "Token saved": "Token saved",
+    "Where this token may be used from: networks, addresses or DDNS host names. Empty = from anywhere. The local network with token-free access stays open anyway.": "Where this token may be used from: networks, addresses or DDNS host names. Empty = from anywhere. The local network with token-free access stays open anyway."
   },
   "patterns": []
 }

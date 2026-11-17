@@ -194,25 +194,40 @@ async fn check_token(state: &State, t: &str, ip: IpAddr) -> Option<AccessToken> 
     if !ok {
         return None;
     }
-    // "last used" is informational: write it at most once a minute per token
-    // (the TV app polls several endpoints every second)
+    touch_token(state, &tok, ip).await;
+    Some(tok)
+}
+
+/// Records that a token was used (and from where). "Last used" is informational: written at
+/// most once a minute per token and address – the TV app polls several endpoints every second.
+pub async fn touch_token(state: &State, tok: &AccessToken, ip: IpAddr) {
     let due = {
         static SEEN: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<i64, Instant>>,
+            std::sync::Mutex<std::collections::HashMap<(i64, IpAddr), Instant>>,
         > = std::sync::OnceLock::new();
         let mut m = SEEN.get_or_init(Default::default).lock().unwrap();
+        m.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
         let due = m
-            .get(&tok.id)
+            .get(&(tok.id, ip))
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
         if due {
-            m.insert(tok.id, Instant::now());
+            m.insert((tok.id, ip), Instant::now());
         }
         due
     };
     if due {
-        let _ = state.db.touch_token(tok.id).await;
+        let _ = state.db.touch_token(tok.id, &ip.to_string()).await;
     }
-    Some(tok)
+}
+
+/// The password of an HTTP Basic header (apps put the access token there).
+fn basic_password(headers: &HeaderMap) -> Option<(String, String)> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let b = v.strip_prefix("Basic ")?;
+    let dec = base64::engine::general_purpose::STANDARD.decode(b.trim()).ok()?;
+    let cred = String::from_utf8_lossy(&dec).to_string();
+    let (user, pw) = cred.split_once(':')?;
+    Some((user.to_string(), pw.to_string()))
 }
 
 /// Checks access to streams / M3U / EPG.
@@ -222,8 +237,15 @@ pub async fn stream_access(
     headers: &HeaderMap,
     q: &AuthQuery,
 ) -> Option<StreamAccess> {
+    let open = ip_in(&state.settings.read().unwrap().stream_open_cidrs, ip);
     if let Some(t) = q.token.as_deref().filter(|t| !t.is_empty()) {
-        return check_token(state, t, ip).await.map(StreamAccess::Token);
+        // a token sent from the open local network is still checked (so the panel shows
+        // which device uses it), but a wrong or disabled one does not lock the LAN out
+        return match check_token(state, t, ip).await {
+            Some(tok) => Some(StreamAccess::Token(tok)),
+            None if open => Some(StreamAccess::Network),
+            None => None,
+        };
     }
     if let Some(s) = q.share.as_deref().filter(|s| !s.is_empty()) {
         return match state.db.channel_by_share(s).await {
@@ -231,37 +253,33 @@ pub async fn stream_access(
             _ => None,
         };
     }
-    if ip_in(&state.settings.read().unwrap().stream_open_cidrs, ip) {
+    if open {
+        // identify an app that sends its token anyway (HTTP Basic); never required here
+        if let Some((_, pw)) = basic_password(headers) {
+            if let Some(tok) = check_token(state, &pw, ip).await {
+                return Some(StreamAccess::Token(tok));
+            }
+        }
         return Some(StreamAccess::Network);
     }
     if let Some(u) = session_user(state, headers).await {
         return Some(StreamAccess::Session(u));
     }
     // HTTP Basic: password = access token or a panel user's login/password
-    if let Some(v) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(b) = v.strip_prefix("Basic ") {
-            if let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(b.trim()) {
-                let cred = String::from_utf8_lossy(&dec).to_string();
-                if let Some((user, pw)) = cred.split_once(':') {
-                    if let Some(t) = check_token(state, pw, ip).await {
-                        return Some(StreamAccess::Token(t));
-                    }
-                    // like tvheadend: user login and password (e.g. Kodi, TVHGuide, IPTV apps)
-                    if !login_allowed(state, ip) {
-                        return None;
-                    }
-                    if let Ok(Some(u)) = state.db.user_by_name(user).await {
-                        if verify_password(pw, &u.password_hash) {
-                            return Some(StreamAccess::Session(u));
-                        }
-                    }
-                    login_failed(state, ip);
-                }
+    if let Some((user, pw)) = basic_password(headers) {
+        if let Some(t) = check_token(state, &pw, ip).await {
+            return Some(StreamAccess::Token(t));
+        }
+        // like tvheadend: user login and password (e.g. Kodi, TVHGuide, IPTV apps)
+        if !login_allowed(state, ip) {
+            return None;
+        }
+        if let Ok(Some(u)) = state.db.user_by_name(&user).await {
+            if verify_password(&pw, &u.password_hash) {
+                return Some(StreamAccess::Session(u));
             }
         }
+        login_failed(state, ip);
     }
     None
 }

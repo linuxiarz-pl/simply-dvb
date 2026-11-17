@@ -196,13 +196,23 @@ impl Session {
                         .unwrap_or(false);
                 if cidr_ok {
                     tracing::info!(target: "access", "HTSP: token “{}” accepted from {} ({})", t.name, self.ip, self.client.trim());
-                    let _ = self.state.db.touch_token(t.id).await;
+                    crate::auth::touch_token(&self.state, &t, self.ip).await;
                     self.access = Access::Token(t.token);
                 } else {
                     tracing::warn!(target: "access", "HTSP: token “{}” not allowed from {}", t.name, self.ip);
                 }
                 return;
             }
+        }
+        if matches!(self.access, Access::Network) {
+            // the open local network does not need a login: keep that access
+            tracing::info!(
+                target: "access",
+                "HTSP: login '{}' from {} not recognised – local network access",
+                m.get_str("username").unwrap_or(""),
+                self.ip
+            );
+            return;
         }
         tracing::warn!(
             target: "access",
@@ -214,7 +224,8 @@ impl Session {
     }
 
     async fn handle(&mut self, method: &str, m: &Msg) -> Result<Msg> {
-        if m.get("digest").is_some() && matches!(self.access, Access::None) {
+        // also in the open local network: the token identifies the device (panel: last used)
+        if m.get("digest").is_some() && matches!(self.access, Access::None | Access::Network) {
             self.try_auth(m).await;
         }
         match method {

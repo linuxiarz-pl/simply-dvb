@@ -729,7 +729,10 @@
     "Driver timing": "Czasy sterownika",
     "stats": "statystyki",
     "max gap": "maks. przerwa",
-    "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter.": "Czas ostatniego odczytu statystyk sygnału z demodulatora i najdłuższa przerwa między odczytami strumienia. Wysokie wartości wskazują na wolny sterownik (I2C) i mogą powodować przycinanie obrazu."
+    "Time of the last signal statistics read from the demodulator and the longest pause between reads of the stream. High values point to a slow driver (I2C) and can make playback stutter.": "Czas ostatniego odczytu statystyk sygnału z demodulatora i najdłuższa przerwa między odczytami strumienia. Wysokie wartości wskazują na wolny sterownik (I2C) i mogą powodować przycinanie obrazu.",
+    "Edit token": "Edytuj token",
+    "Token saved": "Token zapisany",
+    "Where this token may be used from: networks, addresses or DDNS host names. Empty = from anywhere. The local network with token-free access stays open anyway.": "Skąd można używać tego tokenu: sieci, adresy lub nazwy DDNS. Puste = z dowolnego miejsca. Sieć lokalna z dostępem bez tokenu i tak pozostaje otwarta."
   },
   "patterns": [
     {
