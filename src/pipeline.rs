@@ -17,6 +17,7 @@ pub const PROFILES: &[(&str, &str)] = &[
     ("pass", "Original (no transcoding)"),
     ("aac", "Video unchanged, audio converted to AAC (browsers)"),
     ("h264", "Full transcoding to H.264 720p + AAC"),
+    ("h264_480", "Full transcoding to H.264 480p + AAC (slow connections)"),
 ];
 
 pub fn valid_profile(p: &str) -> bool {
@@ -34,7 +35,10 @@ pub fn normalize_profile(p: &str) -> &'static str {
         | "webtv-h264-aac-matroska"
         | "webtv-vp8-vorbis-webm"
         | "webtv-h264"
-        | "h264-aac" => "h264",
+        | "h264-aac"
+        | "720p"
+        | "h264_720" => "h264",
+        "h264_480" | "h264-480" | "480p" | "sd" | "low" => "h264_480",
         _ => "pass",
     }
 }
@@ -156,7 +160,36 @@ pub struct ServiceStream {
     _tasks: AbortOnDrop,
 }
 
-fn ffmpeg_args(profile: &str, h264_args: &str) -> Vec<String> {
+/// Video arguments of the 480p profile: the H.264 arguments with the picture scaled to
+/// 480 lines and the bitrate capped for slow connections.
+fn args_480(h264_args: &str) -> Vec<String> {
+    let mut a = shell_split(h264_args);
+    let mut scaled = false;
+    for i in 0..a.len() {
+        if (a[i] == "-vf" || a[i] == "-filter:v") && i + 1 < a.len() {
+            let f = &a[i + 1];
+            let new = if let Some(p) = f.find("scale=") {
+                let end = f[p..].find(',').map(|e| p + e).unwrap_or(f.len());
+                format!("{}scale=-2:480{}", &f[..p], &f[end..])
+            } else {
+                format!("{f},scale=-2:480")
+            };
+            a[i + 1] = new;
+            scaled = true;
+        }
+    }
+    if !scaled {
+        a.splice(0..0, ["-vf".to_string(), "scale=-2:480".to_string()]);
+    }
+    a.extend(
+        ["-maxrate", "1500k", "-bufsize", "3000k"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    a
+}
+
+fn ffmpeg_args(profile: &str, h264_args: &str, keyframe_secs: f64) -> Vec<String> {
     let mut a: Vec<String> = [
         "-hide_banner",
         "-nostdin",
@@ -184,7 +217,13 @@ fn ffmpeg_args(profile: &str, h264_args: &str) -> Vec<String> {
     .collect();
     match profile {
         "aac" => a.extend(["-c:v", "copy"].iter().map(|s| s.to_string())),
+        "h264_480" => a.extend(args_480(h264_args)),
         _ => a.extend(shell_split(h264_args)),
+    }
+    if profile != "aac" {
+        // keyframes at the HLS segment length, so segments can be cut that short
+        a.push("-force_key_frames".into());
+        a.push(format!("expr:gte(t,n_forced*{keyframe_secs})"));
     }
     a.extend(
         [
@@ -320,7 +359,7 @@ pub async fn open_service(
 
     let s = state.settings();
     let mut child = tokio::process::Command::new(&s.ffmpeg_path)
-        .args(ffmpeg_args(profile, &s.ffmpeg_h264_args))
+        .args(ffmpeg_args(profile, &s.ffmpeg_h264_args, s.hls_segment()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -405,6 +444,11 @@ mod tests {
             vec!["-vf", "scale=-2:min(720,ih)", "-crf", "23"]
         );
         assert_eq!(shell_split("  a  \"b c\" ''"), vec!["a", "b c", ""]);
-        assert!(ffmpeg_args("aac", "").contains(&"copy".to_string()));
+        assert!(ffmpeg_args("aac", "", 1.0).contains(&"copy".to_string()));
+        let a = ffmpeg_args("h264_480", "-vf yadif=0:-1:1,scale=-2:720 -c:v libx264", 1.0);
+        assert!(a.contains(&"yadif=0:-1:1,scale=-2:480".to_string()));
+        assert!(a.contains(&"1500k".to_string()));
+        let a = args_480("-c:v libx264");
+        assert_eq!(&a[..2], &["-vf".to_string(), "scale=-2:480".to_string()]);
     }
 }

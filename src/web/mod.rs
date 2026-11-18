@@ -89,6 +89,12 @@ async fn api_guard(
         return next.run(req).await;
     }
     let Some(user) = auth::session_user(&state, req.headers()).await else {
+        // "Am I signed in?" is a question, not a failed request: the panel asks it on start
+        // to decide whether to show the login form, so it gets a plain answer instead of a
+        // 401 that browsers log as an error. Every protected endpoint still answers 401.
+        if path == "/api/me" && method == Method::GET {
+            return Json(serde_json::json!({"authenticated": false})).into_response();
+        }
         return ApiError(StatusCode::UNAUTHORIZED, "login required".into()).into_response();
     };
     let viewer_ok = path == "/api/logout" || path == "/api/me/password" || path == "/api/me/prefs";
@@ -223,6 +229,7 @@ pub fn router(state: State) -> Router {
             put(api::channel_update).delete(api::channel_delete),
         )
         .route("/api/channels/{id}/share", post(api::channel_share))
+        .route("/api/channels/{id}/move", post(api::channel_move))
         .route(
             "/api/channels/{id}/icon",
             post(api::channel_icon_upload).delete(api::channel_icon_delete),

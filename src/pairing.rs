@@ -27,8 +27,8 @@ pub struct Pairing {
     pub ip: String,
     pub created: Instant,
     pub created_unix: i64,
-    /// Set when an administrator confirmed: (token, token name).
-    pub token: Option<(String, String)>,
+    /// Set when an administrator confirmed: (password, account name, login).
+    pub token: Option<(String, String, String)>,
 }
 
 fn store() -> &'static Mutex<HashMap<String, Pairing>> {
@@ -98,12 +98,12 @@ pub fn get(code: &str) -> Option<Pairing> {
 }
 
 /// Attaches the created token to a waiting request.
-pub fn confirm(code: &str, token: String, name: String) -> bool {
+pub fn confirm(code: &str, token: String, name: String, login: String) -> bool {
     let mut m = store().lock().unwrap();
     purge(&mut m);
     match m.get_mut(&normalize(code)) {
         Some(p) if p.token.is_none() => {
-            p.token = Some((token, name));
+            p.token = Some((token, name, login));
             true
         }
         _ => false,
@@ -113,7 +113,11 @@ pub fn confirm(code: &str, token: String, name: String) -> bool {
 pub enum Poll {
     Unknown,
     Pending,
-    Done { token: String, name: String },
+    Done {
+        token: String,
+        name: String,
+        login: String,
+    },
 }
 
 /// The TV asks whether its request was confirmed; a confirmed request is handed out once.
@@ -131,8 +135,8 @@ pub fn poll(secret: &str) -> Poll {
         return Poll::Pending;
     }
     let p = m.remove(&code).unwrap();
-    let (token, name) = p.token.unwrap();
-    Poll::Done { token, name }
+    let (token, name, login) = p.token.unwrap();
+    Poll::Done { token, name, login }
 }
 
 #[cfg(test)]
@@ -147,8 +151,8 @@ mod tests {
         assert!(matches!(poll(&p.secret), Poll::Pending));
         let typed = format!("{}-{}", &p.code[..3], p.code[3..].to_lowercase());
         assert!(get(&typed).is_some());
-        assert!(confirm(&typed, "tok".into(), "TV".into()));
-        assert!(!confirm(&p.code, "x".into(), "y".into()));
+        assert!(confirm(&typed, "tok".into(), "TV".into(), "tv".into()));
+        assert!(!confirm(&p.code, "x".into(), "y".into(), "z".into()));
         assert!(matches!(poll(&p.secret), Poll::Done { ref token, .. } if token == "tok"));
         // handed out only once
         assert!(matches!(poll(&p.secret), Poll::Unknown));

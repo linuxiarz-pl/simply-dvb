@@ -46,11 +46,24 @@ pub enum UserCmd {
 
 #[derive(Subcommand)]
 pub enum TokenCmd {
-    /// List access tokens (for TV apps, players, PVR clients)
+    /// List access tokens and TV users (TVs, apps, players, PVR clients)
     List,
-    /// Create a token and print it with ready-to-use URLs
+    /// Create an access token (or, with --user / --login / --password, a TV user with
+    /// login and password) and print it with ready-to-use URLs
     Add {
         name: String,
+        /// Create a TV user (login + password, both required to sign in) instead of a token
+        #[arg(long)]
+        user: bool,
+        /// TV user: login (tvheadend user name); default: made from the name
+        #[arg(long)]
+        login: Option<String>,
+        /// TV user: own password (min. 8 characters); default: generated
+        #[arg(long)]
+        password: Option<String>,
+        /// The account may not schedule recordings
+        #[arg(long)]
+        no_record: bool,
         /// Allowed networks/addresses/DDNS host names (comma separated; empty = anywhere)
         #[arg(long, default_value = "")]
         allow: String,
@@ -58,14 +71,20 @@ pub enum TokenCmd {
         #[arg(long, default_value = "http://SERVER:9981")]
         base_url: String,
     },
-    /// Enable or disable a token
+    /// Set a new password (generated if none is given)
+    Password {
+        /// Name or login of the account
+        name: String,
+        password: Option<String>,
+    },
+    /// Enable or disable an account (name or login)
     Enable {
         name: String,
     },
     Disable {
         name: String,
     },
-    /// Delete a token
+    /// Delete an account (name or login)
     Delete {
         name: String,
     },
@@ -302,22 +321,24 @@ async fn token_by_name(db: &Db, name: &str) -> Result<simply_dvb::db::AccessToke
     db.tokens()
         .await?
         .into_iter()
-        .find(|t| t.name == name)
-        .with_context(|| format!("no token named {name}"))
+        .find(|t| t.name == name || t.username.as_deref() == Some(name))
+        .with_context(|| format!("no client account named {name}"))
 }
 
 pub async fn token(db: &Db, cmd: TokenCmd) -> Result<()> {
     match cmd {
         TokenCmd::List => {
             println!(
-                "{:<20} {:<8} {:<34} {:<30} LAST USED",
-                "NAME", "STATE", "TOKEN", "ALLOWED FROM"
+                "{:<20} {:<16} {:<8} {:<7} {:<34} {:<30} LAST USED",
+                "NAME", "LOGIN", "STATE", "RECORD", "PASSWORD", "ALLOWED FROM"
             );
             for t in db.tokens().await? {
                 println!(
-                    "{:<20} {:<8} {:<34} {:<30} {}",
+                    "{:<20} {:<16} {:<8} {:<7} {:<34} {:<30} {}",
                     t.name,
+                    t.username.as_deref().unwrap_or("-"),
                     if t.enabled { "enabled" } else { "disabled" },
+                    if t.can_record { "yes" } else { "no" },
                     t.token,
                     if t.allow_cidrs.is_empty() {
                         "anywhere".to_string()
@@ -330,36 +351,104 @@ pub async fn token(db: &Db, cmd: TokenCmd) -> Result<()> {
         }
         TokenCmd::Add {
             name,
+            user,
+            login,
+            password,
+            no_record,
             allow,
             base_url,
         } => {
             simply_dvb::settings::parse_cidrs(&allow).map_err(anyhow::Error::msg)?;
-            if db.tokens().await?.iter().any(|t| t.name == name) {
-                bail!("a token named {name} already exists");
+            let all = db.tokens().await?;
+            if all.iter().any(|t| t.name == name) {
+                bail!("an account named {name} already exists");
             }
-            let token = auth::random_token(24);
-            db.create_token(&name, &token, &allow).await?;
+            let user = user || login.is_some() || password.is_some();
+            // only a TV user has a login (made from the name when not given)
+            let login = if !user {
+                None
+            } else {
+                Some(match login {
+                    Some(l) => {
+                        if !simply_dvb::db::valid_login(&l) {
+                            bail!("the login may contain letters, digits and - _ . @");
+                        }
+                        if all.iter().any(|t| {
+                            t.username
+                                .as_deref()
+                                .is_some_and(|u| u.eq_ignore_ascii_case(&l))
+                        }) {
+                            bail!("the login {l} is taken");
+                        }
+                        l
+                    }
+                    None => {
+                        db.free_login(&simply_dvb::db::login_from_name(&name), None)
+                            .await?
+                    }
+                })
+            };
+            let token = match password {
+                Some(p) if p.chars().count() < 8 => {
+                    bail!("the password needs at least 8 characters")
+                }
+                Some(p) if all.iter().any(|t| t.token == p) => bail!("choose another password"),
+                Some(p) => p,
+                None => auth::random_token(24),
+            };
+            let kind = if user { "user" } else { "token" };
+            db.create_token(&name, login.as_deref(), &token, &allow, !no_record, kind)
+                .await?;
             let b = base_url.trim_end_matches('/');
-            println!("Token {name}: {token}");
-            println!("  Playlist (M3U):  {b}/playlist.m3u?token={token}");
-            println!("  EPG (XMLTV):     {b}/epg.xml?token={token}");
-            println!("  tvheadend apps:  user any, password {token}");
+            if user {
+                let login = login.as_deref().unwrap_or("");
+                println!("TV user {name}: login {login}, password {token}");
+                println!("  tvheadend apps (HTSP, HTTP Basic): user {login}, password {token}");
+            } else {
+                println!("Access token {name}: {token}");
+                println!("  Playlist (M3U):  {b}/playlist.m3u?token={token}");
+                println!("  EPG (XMLTV):     {b}/epg.xml?token={token}");
+                println!("  tvheadend apps:  any user name, the token as the password");
+            }
+        }
+        TokenCmd::Password { name, password } => {
+            let mut t = token_by_name(db, &name).await?;
+            // a token is always generated; a TV user may choose its password
+            let p = match password.filter(|_| t.is_user()) {
+                Some(p) => p,
+                None => auth::random_token(24),
+            };
+            if p.chars().count() < 8 {
+                bail!("the password needs at least 8 characters");
+            }
+            if db
+                .tokens()
+                .await?
+                .iter()
+                .any(|o| o.id != t.id && o.token == p)
+            {
+                bail!("choose another password");
+            }
+            t.token = p.clone();
+            db.update_token(&t).await?;
+            println!("{} {name}: {p}", if t.is_user() { "New password of" } else { "New token of" });
         }
         TokenCmd::Enable { name } => {
-            let t = token_by_name(db, &name).await?;
-            db.update_token(t.id, &t.name, &t.allow_cidrs, true).await?;
-            println!("Token {name} enabled");
+            let mut t = token_by_name(db, &name).await?;
+            t.enabled = true;
+            db.update_token(&t).await?;
+            println!("Account {name} enabled");
         }
         TokenCmd::Disable { name } => {
-            let t = token_by_name(db, &name).await?;
-            db.update_token(t.id, &t.name, &t.allow_cidrs, false)
-                .await?;
-            println!("Token {name} disabled");
+            let mut t = token_by_name(db, &name).await?;
+            t.enabled = false;
+            db.update_token(&t).await?;
+            println!("Account {name} disabled");
         }
         TokenCmd::Delete { name } => {
             let t = token_by_name(db, &name).await?;
             db.delete_token(t.id).await?;
-            println!("Token {name} deleted");
+            println!("Account {name} deleted");
         }
     }
     Ok(())

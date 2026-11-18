@@ -207,7 +207,7 @@ pub fn watch_page(
 <title>{n} – {s}</title><link rel="icon" href="/assets/favicon.svg">{a}</head>
 <body class="bare watch">
 <header class="watch-head"><div class="brand-mark">s/d</div><div><div class="eyebrow">Live broadcast</div><h1>{n}</h1></div></header>
-<main class="watch-main"><div id="player" class="player" data-channel="{id}" data-share="{tok}" data-video="{vc}" data-audio="{ac}" data-transcode="{tc}"></div>
+<main class="watch-main"><div id="player" class="player" data-channel="{id}" data-share="{tok}" data-video="{vc}" data-audio="{ac}" data-transcode="{tc}" data-title="{n}"></div>
 <p class="muted small">Shared by {s}</p></main>
 </body></html>"#,
         n = esc(name),

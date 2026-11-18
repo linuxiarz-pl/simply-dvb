@@ -240,7 +240,81 @@ pub struct AccessToken {
     pub last_used: Option<i64>,
     /// Address the token was last used from.
     #[sqlx(default)]
+    #[serde(default)]
     pub last_ip: Option<String>,
+    /// Login of the client account (tvheadend-style user name; the password is `token`).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub username: Option<String>,
+    /// May schedule and cancel recordings (HTSP, tvheadend API).
+    #[sqlx(default)]
+    #[serde(default = "default_true")]
+    pub can_record: bool,
+    /// "token" (the token alone opens access) or "user" (login and password, both required).
+    #[sqlx(default)]
+    #[serde(default = "default_kind")]
+    pub kind: String,
+}
+
+fn default_kind() -> String {
+    "token".into()
+}
+
+impl AccessToken {
+    pub fn is_user(&self) -> bool {
+        self.kind == "user"
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A login made from a display name: lower case, letters/digits and `-`, Polish letters
+/// spelled without accents ("Salon Sony TV" → "salon-sony-tv").
+pub fn login_from_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().to_lowercase().chars() {
+        let c = match ch {
+            'ą' => 'a',
+            'ć' => 'c',
+            'ę' => 'e',
+            'ł' => 'l',
+            'ń' => 'n',
+            'ó' => 'o',
+            'ś' => 's',
+            'ź' | 'ż' => 'z',
+            'ä' => 'a',
+            'ö' => 'o',
+            'ü' => 'u',
+            'é' | 'è' => 'e',
+            'á' | 'à' => 'a',
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        };
+        if c == '-' && (out.is_empty() || out.ends_with('-')) {
+            continue;
+        }
+        out.push(c);
+    }
+    let out = out
+        .trim_end_matches('-')
+        .chars()
+        .take(32)
+        .collect::<String>();
+    if out.is_empty() {
+        "client".into()
+    } else {
+        out
+    }
+}
+
+/// Is this a usable login? (what `login_from_name` produces, plus `.` and `_`)
+pub fn valid_login(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
 }
 
 /// A panel session (signed-in browser).
@@ -956,6 +1030,43 @@ impl Db {
     }
 
     /// Numbers channels in the given order (1..n), the rest after them.
+    /// Gives channel `id` the number `number`. Channels from that number up move by one,
+    /// but only as far as the first free number, so the rest of the numbering (gaps,
+    /// blocks such as 100+) stays as it is. The old number of the channel stays free.
+    pub async fn move_channel(&self, id: i64, number: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let others: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT id, number FROM channels WHERE id != ? AND number >= ? ORDER BY number, name",
+        )
+        .bind(id)
+        .bind(number)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut next = number;
+        let mut shift = Vec::new();
+        for (oid, n) in others {
+            if n > next {
+                break; // a gap: the cascade stops here
+            }
+            next = n + 1;
+            shift.push((oid, n + 1));
+        }
+        for (oid, n) in shift.iter().rev() {
+            sqlx::query("UPDATE channels SET number = ? WHERE id = ?")
+                .bind(n)
+                .bind(oid)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("UPDATE channels SET number = ? WHERE id = ?")
+            .bind(number)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn reorder_channels(&self, ids: &[i64]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let all: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels ORDER BY number, name")
@@ -1315,6 +1426,44 @@ impl Db {
             .await?)
     }
 
+    /// `base`, or `base-2`, `base-3`… – the first login no other account has.
+    pub async fn free_login(&self, base: &str, except: Option<i64>) -> Result<String> {
+        let mut n = 1;
+        loop {
+            let cand = if n == 1 {
+                base.to_string()
+            } else {
+                format!("{base}-{n}")
+            };
+            let taken: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM access_tokens WHERE username = ? COLLATE NOCASE",
+            )
+            .bind(&cand)
+            .fetch_optional(&self.pool)
+            .await?;
+            if taken.is_none() || taken == except {
+                return Ok(cand);
+            }
+            n += 1;
+        }
+    }
+
+    pub async fn token_by_id(&self, id: i64) -> Result<Option<AccessToken>> {
+        Ok(sqlx::query_as("SELECT * FROM access_tokens WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn token_by_login(&self, login: &str) -> Result<Option<AccessToken>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM access_tokens WHERE username = ? COLLATE NOCASE AND enabled = 1",
+        )
+        .bind(login)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     pub async fn token_by_value(&self, token: &str) -> Result<Option<AccessToken>> {
         Ok(
             sqlx::query_as("SELECT * FROM access_tokens WHERE token = ? AND enabled = 1")
@@ -1324,31 +1473,42 @@ impl Db {
         )
     }
 
-    pub async fn create_token(&self, name: &str, token: &str, cidrs: &str) -> Result<i64> {
+    /// An access token (`login` None) or a TV user (login + password).
+    pub async fn create_token(
+        &self,
+        name: &str,
+        login: Option<&str>,
+        token: &str,
+        cidrs: &str,
+        can_record: bool,
+        kind: &str,
+    ) -> Result<i64> {
         let r = sqlx::query(
-            "INSERT INTO access_tokens(name, token, allow_cidrs, created_at) VALUES(?, ?, ?, ?)",
+            "INSERT INTO access_tokens(name, username, token, allow_cidrs, can_record, kind, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(name)
+        .bind(login)
         .bind(token)
         .bind(cidrs)
+        .bind(can_record)
+        .bind(kind)
         .bind(now())
         .execute(&self.pool)
         .await?;
         Ok(r.last_insert_rowid())
     }
 
-    pub async fn update_token(
-        &self,
-        id: i64,
-        name: &str,
-        cidrs: &str,
-        enabled: bool,
-    ) -> Result<()> {
-        sqlx::query("UPDATE access_tokens SET name = ?, allow_cidrs = ?, enabled = ? WHERE id = ?")
-            .bind(name)
-            .bind(cidrs)
-            .bind(enabled)
-            .bind(id)
+    pub async fn update_token(&self, t: &AccessToken) -> Result<()> {
+        sqlx::query(
+            "UPDATE access_tokens SET name = ?, username = ?, token = ?, allow_cidrs = ?, enabled = ?, can_record = ? WHERE id = ?",
+        )
+        .bind(&t.name)
+        .bind(&t.username)
+        .bind(&t.token)
+        .bind(&t.allow_cidrs)
+        .bind(t.enabled)
+        .bind(t.can_record)
+        .bind(t.id)
             .execute(&self.pool)
             .await?;
         Ok(())

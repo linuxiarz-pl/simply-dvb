@@ -29,13 +29,13 @@ Tested with **Silicon Labs Si2168** (DVB-T/T2/C) cards + Si2157 tuner.
 | Tuners | Native Linux DVB API v5 (ioctl, no `dvbv5-zap`/`w_scan`), multiple adapters, signal strength (dBm/%), SNR (dB), error counter, one multiplex shared by many clients, **kernel PID filtering** (only the PIDs clients need plus EPG/SI tables are read – far less CPU than reading the whole multiplex; can be switched off in Settings), priorities (recordings > watching > background EPG), virtual adapter from `.ts` files |
 | Scanning | DVB-T, DVB-T2 (PLP), DVB-C (symbol rate, QAM). Lists: Europe UHF 21–48 (after the 700 MHz refarming) and 21–69, VHF III + UHF, Italy, Australia (7 MHz), New Zealand, cable 114–858 MHz, custom list, rescan of saved muxes. **NIT discovery** (muxes announced by the network are queued automatically), LCN, automatic channel creation, **background scan** of saved muxes on an idle adapter (every 24 h by default; it gives way immediately when someone starts watching or recording); DVB text in every character table (ISO 6937, ISO 8859-1…16, UTF-8, UCS-2, GB2312, Big5) |
 | Channels | Drag-and-drop ordering, numbering, groups, enable/disable, icons (automatic lookup in logo repositories in the background, upload, URL), manual service binding; filters (type, group, enabled, hide scrambled/broken, without icon/EPG) with bulk enable/disable/delete of the filtered list |
-| Streams | Live HLS (segmented on keyframes, H.264/HEVC/MPEG-2), continuous MPEG-TS (starting at a keyframe), ffmpeg profiles: `pass` (original), `aac` (audio → AAC), `h264` (HEVC/MPEG-2 → H.264 720p) |
+| Streams | Live HLS (segmented on keyframes, H.264/HEVC/MPEG-2), continuous MPEG-TS (starting at a keyframe), ffmpeg profiles: `pass` (original), `aac` (audio → AAC), `h264` (HEVC/MPEG-2 → H.264 720p), `h264_480` (480p for slow connections); low-latency mode with 1-second segments (~2–3 s behind the broadcast) |
 | M3U / XMLTV | `/playlist.m3u` with `tvg-id`, `tvg-chno`, `tvg-logo`, `group-title`, `url-tvg`; `/epg.xml`; **tvheadend paths**: `/playlist`, `/stream/channelid/<id>`, `/xmltv/channels`, `/imagecache/<id>` |
 | Ports | Panel/API on **9980**, separate stream port **9981** (like tvheadend's HTTP, no panel – safe to expose), **HTSP on 9982** (like tvheadend: Kodi HTSP client, TVHClient, PVR apps) |
 | EPG | Over the air (EIT p/f + schedule, including other muxes), periodic walk over all muxes, **XMLTV import from a URL** (e.g. `https://epg.ovh/pl.xml`, `.xml`/`.xml.gz`), channel matching by id or name, id suggestions from imported sources |
-| Browser | hls.js player, automatic profile selection based on the codecs the browser supports (HEVC, AC-3, MP2…) with fallback on errors, EPG grid, one-click recording |
+| Browser | hls.js player with its own controls (like Twitch): LIVE button, quality menu (Auto / Source / 720p / 480p – Auto steps down when playback stalls), video stats, theatre mode, picture-in-picture; automatic profile selection based on the codecs the browser supports (HEVC, AC-3, MP2…) with fallback on errors, EPG grid, one-click recording |
 | Sharing | Public link to a single channel (`/watch/<token>`) – a player page without access to other channels |
-| Security | Panel login (argon2, HttpOnly sessions, CSRF protection, rate limit), *administrator* / *viewer* roles, ACL: networks with token-free stream access, networks allowed to reach the panel, access tokens (optionally limited to networks), trusted reverse proxies. ACL entries may be networks, addresses or **DDNS host names** (for a dynamic public IP; re-resolved every minute) |
+| Security | Panel login (argon2, HttpOnly sessions, CSRF protection, rate limit), *administrator* / *viewer* roles, ACL: networks with token-free stream access, networks allowed to reach the panel, two ways in for TVs and apps – **access tokens** (the token alone, also in links) and **TV users** (login + password like tvheadend users, over HTSP and HTTP) – both optionally limited to networks and to watching only (no recording); trusted reverse proxies. ACL entries may be networks, addresses or **DDNS host names** (for a dynamic public IP; re-resolved every minute) |
 | Recording | From the EPG (with padding) or manual; **series rules** (title fragment or regex, optional channel – like tvheadend's autorec) with a preview of matching programmes; `.ts` file + index, in-browser playback (HLS VOD with byte ranges), download, resume after restart; automatic cleanup (age, minimum free space); **schedule** view per day with **tuner-conflict detection** |
 | Player | Keyboard shortcuts: ↑/↓ channel, digits – channel number, F – fullscreen, P – picture-in-picture, M – mute, space – pause, ? – help; OSD with channel number and name |
 | Monitoring | Live charts on the overview (15 min history): CPU (system and process), memory, process RSS, streaming throughput, **application traffic** per protocol (MPEG-TS, HLS, HTSP) and from the tuners, clients/HLS sessions, temperature, load; per tuner: mux bitrate, signal strength (%/dBm), SNR, uncorrected blocks, **BER**, **stream errors (CC/TEI)**, lock stages (signal/carrier/FEC/sync/lock), transmission parameters, PIDs/stuffing and **hardware details** (bus, driver, product, USB speed, frequency range, capabilities). **Antenna meter** (*Tuners → Antenna meter*): big live strength/SNR readout with a quality verdict and optional beeps for aligning the antenna from a phone. `/metrics` in Prometheus format. Active clients with protocol, device, address, access, duration and rate |
@@ -136,7 +136,7 @@ After scanning and arranging the list you only need to change the server address
 | `/xmltv`, `/xmltv/channels` | same | channel ids = `tvg-id` from the playlist |
 | `/imagecache/<id>` | same | channel logo |
 | JSON API `/api/serverinfo`, `/api/channel/grid`, `/api/channeltag/grid`, `/api/epg/events/grid`, `/api/dvr/entry/*`, `/dvrfile/<uuid>` | same (on the stream port) | used by PVR Live, Sparkle TV and other Android TV “Live Channels” sources |
-| `?auth=<code>`, `?ticket=<ticket>`, HTTP Basic (login/password) | access token as `auth`/`ticket`; Basic: a panel user's login and password, or a token as the password | |
+| `?auth=<code>`, `?ticket=<ticket>`, HTTP Basic (login/password) | an access token as `auth`/`ticket` (or an HTSP ticket); Basic: any user name + a token, a TV user's login and password, or a panel user's | |
 | `?profile=pass`, `webtv-h264-aac-mpegts` … | `pass`; webtv profiles → `h264`; unknown → `pass` | |
 | port 9981 (HTTP) | **9981 – separate stream port** (no panel or API) | panel on **9980** |
 | port 9982 (HTSP) | **9982 – HTSP server** | Kodi “Tvheadend HTSP Client”, TVHClient, PVR apps |
@@ -148,8 +148,11 @@ Things worth knowing:
   Supported: channels and tags, EPG (async updates, queries), live streaming (frames as `muxpkt`, signal and
   queue status), recordings (list, schedule, cancel, delete, playback over HTSP), disk space, tickets for HTTP.
   Not supported: timeshift (pause/rewind of live TV) and recording rules over HTSP (use the panel).
-  Authentication: open networks need no login; elsewhere enter any user name and an **access token as the
-  password** (HTSP digests cannot be checked against stored panel passwords).
+  Authentication: open networks need no login; elsewhere either an **access token** (as the password, with
+  any user name) or the **login and password of a TV user** (*Access → TV users*), like a tvheadend user.
+  A TV user's streams get short-lived HTSP tickets, so its password never appears in a URL. Panel users
+  cannot log in over HTSP – its digest login needs the password in clear, and panel passwords are stored
+  only as hashes.
 * While tvheadend still holds port **9981** (or **9982**), simply-dvb keeps running: streams are served on the panel port
   and the stream port is taken over automatically (checked every 15 s) as soon as tvheadend is stopped –
   no restart needed, and TV apps keep their `:9981` URLs.
@@ -185,7 +188,7 @@ after stopping tvheadend, simply-dvb takes over 9981 by itself.
 
 | URL | Description |
 |---|---|
-| `/playlist.m3u` | Playlist. Parameters: `format=ts\|hls`, `profile=pass\|aac\|h264`, `token=` |
+| `/playlist.m3u` | Playlist. Parameters: `format=ts\|hls`, `profile=pass\|aac\|h264\|h264_480`, `token=` |
 | `/epg.xml` | XMLTV for enabled channels |
 | `/stream/<id>.ts` | Continuous MPEG-TS of a channel (optional `profile=`) |
 | `/hls/<id>/index.m3u8` | Live HLS of a channel (optional `profile=`) |
@@ -222,7 +225,12 @@ fails, explains why and offers *Open in VLC*. The TV page shows which codecs the
 * `pass` – unchanged,
 * `aac` – video unchanged, audio transcoded to AAC (lightweight),
 * `h264` – full transcoding to H.264 720p (CPU-heavy; arguments in *Settings → ffmpeg*,
-  VAAPI can be enabled, e.g. `-vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload,scale_vaapi=w=-2:h=720' -c:v h264_vaapi`).
+  VAAPI can be enabled, e.g. `-vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload,scale_vaapi=w=-2:h=720' -c:v h264_vaapi`),
+* `h264_480` – the same arguments scaled to 480 lines, capped at 1.5 Mb/s (slow connections).
+
+In the player the quality menu (gear) offers Auto, Source, 720p and 480p; each lower quality is an ffmpeg process
+started only while someone watches it. *Low latency* (on by default, *Settings → Streaming*) cuts HLS into
+1-second segments, so playback starts in 1–2 s and stays about 2–3 s behind the broadcast.
 
 A profile can also be forced in the player or with the `profile=` URL parameter. TVs, VLC and Kodi decode
 HEVC/E-AC-3 themselves, so the M3U playlists always use the original stream.

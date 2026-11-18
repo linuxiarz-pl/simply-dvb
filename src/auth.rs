@@ -80,15 +80,11 @@ pub fn base_url(state: &State, peer: SocketAddr, headers: &HeaderMap) -> String 
         return s.public_url.clone();
     }
     let trusted = !s.trusted_proxies.is_empty() && ip_in(&s.trusted_proxies, peer.ip());
-    let proto = if trusted {
-        headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("http")
-            .to_string()
-    } else {
-        "http".to_string()
-    };
+    // The scheme only shapes the links this server writes (playlists, EPG, panel links), it
+    // grants nothing – so a reverse proxy's word is taken without listing it as trusted:
+    // a panel served over https behind a proxy that talks plain http to simply-dvb still
+    // gets https links. (The client address, which access rules use, stays trusted-only.)
+    let proto = forwarded_proto(headers).unwrap_or("http").to_string();
     let host = trusted
         .then(|| {
             headers
@@ -104,6 +100,43 @@ pub fn base_url(state: &State, peer: SocketAddr, headers: &HeaderMap) -> String 
         .filter(|c| c.is_ascii_alphanumeric() || ".-:[]_".contains(*c))
         .collect();
     format!("{proto}://{host}")
+}
+
+/// "https" / "http" as a reverse proxy reports it: X-Forwarded-Proto, Forwarded: proto=,
+/// X-Forwarded-Ssl: on or Front-End-Https: on.
+pub fn forwarded_proto(headers: &HeaderMap) -> Option<&'static str> {
+    let get = |n: &str| {
+        headers
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_ascii_lowercase())
+    };
+    let pick = |v: &str| match v {
+        "https" | "wss" => Some("https"),
+        "http" | "ws" => Some("http"),
+        _ => None,
+    };
+    if let Some(v) = get("x-forwarded-proto") {
+        // "https, http" when several proxies are chained: the first is the client's
+        if let Some(p) = pick(v.split(',').next().unwrap_or("").trim()) {
+            return Some(p);
+        }
+    }
+    if let Some(v) = get("forwarded") {
+        for part in v.split([';', ',']) {
+            if let Some(p) = part.trim().strip_prefix("proto=") {
+                if let Some(p) = pick(p.trim_matches('"')) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if get("x-forwarded-ssl").as_deref() == Some("on")
+        || get("front-end-https").as_deref() == Some("on")
+    {
+        return Some("https");
+    }
+    None
 }
 
 pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -154,6 +187,17 @@ pub enum StreamAccess {
 }
 
 impl StreamAccess {
+    /// May schedule, stop or delete recordings through the tvheadend API / HTSP:
+    /// the open local network and administrators yes, client accounts if allowed.
+    pub fn may_record(&self) -> bool {
+        match self {
+            StreamAccess::Network => true,
+            StreamAccess::Session(u) => u.role == "admin",
+            StreamAccess::Token(t) => t.can_record,
+            StreamAccess::Share(_) => false,
+        }
+    }
+
     pub fn who(&self) -> String {
         match self {
             StreamAccess::Network => "local network".into(),
@@ -186,7 +230,69 @@ pub struct AuthQuery {
 }
 
 async fn check_token(state: &State, t: &str, ip: IpAddr) -> Option<AccessToken> {
-    let tok = state.db.token_by_value(t).await.ok().flatten()?;
+    // an HTSP ticket handed to a signed-in TV user (its password never goes into a URL)
+    if let Some(pw) = ticket_password(t) {
+        return check_account(state, Some(Login::Ticket), &pw, ip).await;
+    }
+    check_account(state, None, t, ip).await
+}
+
+/// How a password arrived: with a login (HTTP Basic, HTSP) or through an HTSP ticket.
+enum Login<'a> {
+    Name(&'a str),
+    Ticket,
+}
+
+type Tickets = std::sync::Mutex<std::collections::HashMap<String, (String, Instant)>>;
+
+fn tickets() -> &'static Tickets {
+    static T: std::sync::OnceLock<Tickets> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// A short-lived ticket (like tvheadend's) for a TV user signed in over HTSP: the app opens
+/// the HTTP stream with `?ticket=` – the user's password never appears in a URL.
+pub fn issue_ticket(password: &str) -> String {
+    let t = random_token(32);
+    let mut m = tickets().lock().unwrap();
+    m.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
+    m.insert(t.clone(), (password.to_string(), Instant::now()));
+    t
+}
+
+fn ticket_password(t: &str) -> Option<String> {
+    let m = tickets().lock().unwrap();
+    m.get(t)
+        .filter(|(_, at)| at.elapsed() < Duration::from_secs(600))
+        .map(|(pw, _)| pw.clone())
+}
+
+/// Does `user` log in with this entry? An access token opens access on its own (any user
+/// name – apps put it in the password field); a TV user needs its login and password.
+pub fn login_matches(tok: &AccessToken, user: &str) -> bool {
+    if !tok.is_user() {
+        return true;
+    }
+    let u = user.trim();
+    tok.username
+        .as_deref()
+        .is_some_and(|l| l.eq_ignore_ascii_case(u))
+}
+
+/// An access token or TV user by password (and login, for HTTP Basic), allowed from `ip`.
+async fn check_account(
+    state: &State,
+    login: Option<Login<'_>>,
+    pw: &str,
+    ip: IpAddr,
+) -> Option<AccessToken> {
+    let tok = state.db.token_by_value(pw).await.ok().flatten()?;
+    match login {
+        Some(Login::Name(u)) if !login_matches(&tok, u) => return None,
+        // ?auth= / ?token= carry access tokens; a TV user's password alone is not enough
+        None if tok.is_user() => return None,
+        _ => {}
+    }
     let ok = tok.allow_cidrs.trim().is_empty()
         || parse_cidrs(&tok.allow_cidrs)
             .map(|n| ip_in(&n, ip))
@@ -224,7 +330,9 @@ pub async fn touch_token(state: &State, tok: &AccessToken, ip: IpAddr) {
 fn basic_password(headers: &HeaderMap) -> Option<(String, String)> {
     let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let b = v.strip_prefix("Basic ")?;
-    let dec = base64::engine::general_purpose::STANDARD.decode(b.trim()).ok()?;
+    let dec = base64::engine::general_purpose::STANDARD
+        .decode(b.trim())
+        .ok()?;
     let cred = String::from_utf8_lossy(&dec).to_string();
     let (user, pw) = cred.split_once(':')?;
     Some((user.to_string(), pw.to_string()))
@@ -255,8 +363,8 @@ pub async fn stream_access(
     }
     if open {
         // identify an app that sends its token anyway (HTTP Basic); never required here
-        if let Some((_, pw)) = basic_password(headers) {
-            if let Some(tok) = check_token(state, &pw, ip).await {
+        if let Some((user, pw)) = basic_password(headers) {
+            if let Some(tok) = check_account(state, Some(Login::Name(&user)), &pw, ip).await {
                 return Some(StreamAccess::Token(tok));
             }
         }
@@ -265,9 +373,9 @@ pub async fn stream_access(
     if let Some(u) = session_user(state, headers).await {
         return Some(StreamAccess::Session(u));
     }
-    // HTTP Basic: password = access token or a panel user's login/password
+    // HTTP Basic, like tvheadend: a client account's login and password, or a panel user's
     if let Some((user, pw)) = basic_password(headers) {
-        if let Some(t) = check_token(state, &pw, ip).await {
+        if let Some(t) = check_account(state, Some(Login::Name(&user)), &pw, ip).await {
             return Some(StreamAccess::Token(t));
         }
         // like tvheadend: user login and password (e.g. Kodi, TVHGuide, IPTV apps)

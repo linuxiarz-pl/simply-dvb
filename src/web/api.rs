@@ -3,7 +3,7 @@
 use super::{ApiError, ApiResult, CurrentUser};
 use crate::app::State;
 use crate::auth::{self, SESSION_COOKIE};
-use crate::db::{now, Channel, Service};
+use crate::db::{now, AccessToken, Channel, Service};
 use crate::dvb::{DeliverySystem, TuneParams};
 use crate::scanjob::{self, ScanRequest};
 use crate::settings::{parse_cidrs, Settings};
@@ -94,10 +94,7 @@ pub async fn login(
         )
         .await?;
     tracing::info!(target: "access", "signed in {} from {ip} ({})", user.username, user_agent(&headers));
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        == Some("https")
+    let secure = auth::forwarded_proto(&headers) == Some("https")
         || state.settings().public_url.starts_with("https://");
     let cookie = format!(
         "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}{}",
@@ -121,8 +118,12 @@ pub async fn logout(
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response())
 }
 
+/// The signed-in user (`authenticated: true`); without a session the panel middleware
+/// answers `{"authenticated": false}`.
 pub async fn me(Extension(CurrentUser(u)): Extension<CurrentUser>) -> Js {
-    Json(json!(u))
+    let mut v = json!(u);
+    v["authenticated"] = json!(true);
+    Json(v)
 }
 
 fn require_admin(u: &crate::db::User) -> Result<(), ApiError> {
@@ -513,9 +514,10 @@ pub async fn pair_poll(
             "pairing request expired or unknown".into(),
         )),
         Poll::Pending => Ok(Json(json!({"status": "pending"}))),
-        Poll::Done { token, name } => Ok(Json(json!({
+        Poll::Done { token, name, login } => Ok(Json(json!({
             "status": "ok",
             "token": token,
+            "username": (!login.is_empty()).then_some(login),
             "name": name,
             "server_name": state.settings().server_name,
             "htsp_port": state.opts.htsp_port,
@@ -589,12 +591,13 @@ pub async fn pair_confirm(
         name = format!("{base} ({n})");
         n += 1;
     }
+    // pairing hands the TV an access token (no login needed with it)
     let token = auth::random_token(24);
     state
         .db
-        .create_token(&name, &token, r.allow_cidrs.trim())
+        .create_token(&name, None, &token, r.allow_cidrs.trim(), true, "token")
         .await?;
-    crate::pairing::confirm(&code, token, name.clone());
+    crate::pairing::confirm(&code, token, name.clone(), String::new());
     state.acl_refresh.notify_one();
     tracing::info!(target: "access", "{} paired device {} as token \"{name}\"", u.username, p.device);
     Ok(Json(json!({"ok": true, "name": name})))
@@ -1367,6 +1370,29 @@ pub async fn channels_order(
 }
 
 #[derive(Deserialize)]
+pub struct MoveReq {
+    number: i64,
+}
+
+/// Puts a channel under a given number (inline number edit in the channel list).
+pub async fn channel_move(
+    AxState(state): AxState<State>,
+    Path(id): Path<i64>,
+    Json(r): Json<MoveReq>,
+) -> ApiResult<Value> {
+    if !(1..=99_999).contains(&r.number) {
+        return Err(ApiError::bad("channel numbers go from 1 to 99999"));
+    }
+    state
+        .db
+        .channel(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("channel does not exist"))?;
+    state.db.move_channel(id, r.number).await?;
+    ok()
+}
+
+#[derive(Deserialize)]
 pub struct ShareReq {
     enabled: bool,
     #[serde(default)]
@@ -1824,13 +1850,54 @@ pub async fn tokens(AxState(state): AxState<State>) -> ApiResult<Value> {
     Ok(Json(json!(state.db.tokens().await?)))
 }
 
+/// A client account (TV or app) as the panel sends it; on update, missing fields stay.
 #[derive(Deserialize)]
 pub struct TokenReq {
-    name: String,
-    #[serde(default)]
-    allow_cidrs: String,
-    #[serde(default = "yes")]
-    enabled: bool,
+    name: Option<String>,
+    /// Login (tvheadend user name). Empty or missing on create: made from the name.
+    username: Option<String>,
+    /// Own password; missing or empty: generated (create) / unchanged (update).
+    password: Option<String>,
+    allow_cidrs: Option<String>,
+    enabled: Option<bool>,
+    can_record: Option<bool>,
+    /// On create: "token" (default; the token alone opens access) or "user" (login + password).
+    kind: Option<String>,
+}
+
+/// Checks an access token / TV user before it is saved: name, login, password and networks.
+async fn check_account(state: &State, t: &AccessToken) -> Result<(), ApiError> {
+    if t.name.trim().is_empty() {
+        return Err(ApiError::bad("enter a name (e.g. Living room TV)"));
+    }
+    let login = t.username.as_deref().unwrap_or("");
+    if t.is_user() && !crate::db::valid_login(login) {
+        return Err(ApiError::bad(
+            "the login may contain letters, digits and - _ . @ (no spaces)",
+        ));
+    }
+    if t.is_user() && t.token.chars().count() < 8 {
+        return Err(ApiError::bad("the password needs at least 8 characters"));
+    }
+    resolve_now(&parse_cidrs(&t.allow_cidrs).map_err(ApiError::bad)?).await;
+    for o in state.db.tokens().await? {
+        if o.id == t.id {
+            continue;
+        }
+        if o.name.eq_ignore_ascii_case(t.name.trim()) {
+            return Err(ApiError::bad("another token or user already has this name"));
+        }
+        if o.username
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(login))
+        {
+            return Err(ApiError::bad("another user already has this login"));
+        }
+        if o.token == t.token {
+            return Err(ApiError::bad("choose another password"));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves host names of a freshly saved access list so they work immediately.
@@ -1851,16 +1918,72 @@ pub async fn token_create(
     AxState(state): AxState<State>,
     Json(r): Json<TokenReq>,
 ) -> ApiResult<Value> {
-    resolve_now(&parse_cidrs(&r.allow_cidrs).map_err(ApiError::bad)?).await;
-    if r.name.trim().is_empty() {
-        return Err(ApiError::bad("enter a token name (e.g. Living room TV)"));
-    }
-    let token = auth::random_token(24);
+    let name = r.name.unwrap_or_default().trim().to_string();
+    let kind = if r.kind.as_deref() == Some("user") {
+        "user"
+    } else {
+        "token"
+    };
+    // only a TV user has a login (made from the name when left empty); a token needs none
+    let login = if kind == "user" {
+        Some(
+            match r
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                Some(u) => u.to_string(),
+                None => {
+                    state
+                        .db
+                        .free_login(&crate::db::login_from_name(&name), None)
+                        .await?
+                }
+            },
+        )
+    } else {
+        None
+    };
+    let name = if name.is_empty() {
+        login.clone().unwrap_or_default()
+    } else {
+        name
+    };
+    // a token is always generated; a TV user may choose its password
+    let password = match r.password.filter(|p| !p.is_empty() && kind == "user") {
+        Some(p) => p,
+        None => auth::random_token(24),
+    };
+    let t = AccessToken {
+        id: 0,
+        name: name.clone(),
+        token: password,
+        allow_cidrs: r.allow_cidrs.unwrap_or_default().trim().to_string(),
+        enabled: true,
+        created_at: 0,
+        last_used: None,
+        last_ip: None,
+        username: login.clone(),
+        can_record: r.can_record.unwrap_or(true),
+        kind: kind.into(),
+    };
+    check_account(&state, &t).await?;
     let id = state
         .db
-        .create_token(r.name.trim(), &token, r.allow_cidrs.trim())
+        .create_token(
+            &t.name,
+            login.as_deref(),
+            &t.token,
+            &t.allow_cidrs,
+            t.can_record,
+            kind,
+        )
         .await?;
-    Ok(Json(json!({"ok": true, "id": id, "token": token})))
+    state.acl_refresh.notify_one();
+    Ok(Json(
+        json!({"ok": true, "id": id, "token": t.token, "username": login}),
+    ))
 }
 
 pub async fn token_update(
@@ -1868,25 +1991,37 @@ pub async fn token_update(
     Path(id): Path<i64>,
     Json(r): Json<TokenReq>,
 ) -> ApiResult<Value> {
-    resolve_now(&parse_cidrs(&r.allow_cidrs).map_err(ApiError::bad)?).await;
-    let name = r.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad("enter a token name (e.g. Living room TV)"));
-    }
-    // names identify devices in lists: keep them unique
-    if state
+    let mut t = state
         .db
-        .tokens()
+        .token_by_id(id)
         .await?
-        .iter()
-        .any(|t| t.id != id && t.name.eq_ignore_ascii_case(name))
-    {
-        return Err(ApiError::bad("another token already has this name"));
+        .ok_or_else(|| ApiError::not_found("account does not exist"))?;
+    if let Some(n) = r.name {
+        t.name = n.trim().to_string();
     }
-    state
-        .db
-        .update_token(id, name, r.allow_cidrs.trim(), r.enabled)
-        .await?;
+    if let Some(u) = r.username.filter(|_| t.is_user()) {
+        t.username = Some(u.trim().to_string());
+    }
+    // a new password: chosen for a TV user, regenerated for a token
+    if let Some(p) = r.password.filter(|p| !p.is_empty()) {
+        t.token = if t.is_user() {
+            p
+        } else {
+            auth::random_token(24)
+        };
+    }
+    if let Some(c) = r.allow_cidrs {
+        t.allow_cidrs = c.trim().to_string();
+    }
+    if let Some(e) = r.enabled {
+        t.enabled = e;
+    }
+    if let Some(c) = r.can_record {
+        t.can_record = c;
+    }
+    check_account(&state, &t).await?;
+    state.db.update_token(&t).await?;
+    state.acl_refresh.notify_one();
     ok()
 }
 
@@ -1911,7 +2046,10 @@ pub async fn links(
                     .stream_port_active
                     .load(std::sync::atomic::Ordering::Relaxed) =>
         {
-            let (scheme, rest) = base.split_once("://").unwrap_or(("http", &base));
+            // The stream port is plain HTTP (players and TV apps rarely speak TLS to it);
+            // only the panel is usually behind an HTTPS proxy – never take its scheme over.
+            let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(&base);
+            let scheme = "http";
             let host = if rest.starts_with('[') {
                 rest.split_once(']')
                     .map(|(h, _)| format!("{h}]"))
@@ -1936,7 +2074,8 @@ pub async fn links(
         })
     };
     let mut list = vec![mk("Local network (no token)".into(), "", "")];
-    for t in tokens.iter().filter(|t| t.enabled) {
+    // links work with access tokens only (a TV user's password never goes into a URL)
+    for t in tokens.iter().filter(|t| t.enabled && !t.is_user()) {
         list.push(mk(
             format!("Token: {}", t.name),
             &format!("?token={}", t.token),
@@ -1951,6 +2090,8 @@ pub async fn links(
         "htsp_port": state.opts.htsp_port,
         "htsp_port_active": state.htsp_port_active.load(std::sync::atomic::Ordering::Relaxed),
         "default_format": s.m3u_format,
+        // links follow this fixed address instead of the one the panel is opened at
+        "public_url": !s.public_url.is_empty(),
         "links": list,
     })))
 }
@@ -2139,8 +2280,9 @@ pub async fn restore(AxState(state): AxState<State>, Json(b): Json<Backup>) -> A
             .execute(&mut *tx).await.map_err(e)?;
     }
     for t in &b.tokens {
-        sqlx::query("INSERT INTO access_tokens(id, name, token, allow_cidrs, enabled, created_at, last_used) VALUES(?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO access_tokens(id, name, token, allow_cidrs, enabled, created_at, last_used, username, can_record, kind) VALUES(?,?,?,?,?,?,?,?,?,?)")
             .bind(t.id).bind(&t.name).bind(&t.token).bind(&t.allow_cidrs).bind(t.enabled).bind(t.created_at).bind(t.last_used)
+            .bind(t.username.clone()).bind(t.can_record).bind(&t.kind)
             .execute(&mut *tx).await.map_err(e)?;
     }
     tx.commit().await.map_err(e)?;

@@ -233,7 +233,7 @@ impl HlsManager {
 async fn run_session(state: &State, sess: &Arc<HlsSession>) -> Result<()> {
     let settings = state.settings();
     let idle = Duration::from_secs(settings.hls_idle_seconds as u64);
-    let window = settings.hls_window as usize;
+    let window = settings.hls_window_len();
     let mut stream = open_service(state, sess.channel_id, &sess.profile, Priority::Normal).await?;
     *sess.adapter.lock().unwrap() = stream.adapter.clone();
     tracing::info!(
@@ -244,7 +244,7 @@ async fn run_session(state: &State, sess: &Arc<HlsSession>) -> Result<()> {
     );
     let mut segmenter = Segmenter::new(
         ServiceFilter::new(None, None),
-        settings.hls_segment_seconds as f64,
+        settings.hls_segment(),
         0,
     );
     let mut aligner = Aligner::new();

@@ -92,6 +92,10 @@ struct Session {
     next_file: i64,
     meta: Option<Task>,
     refresh: Arc<Notify>,
+    /// The signed-in client account may schedule / stop / delete recordings.
+    can_record: bool,
+    /// Signed in as a TV user (login + password): stream URLs get short-lived tickets.
+    user_login: bool,
 }
 
 async fn session(state: State, sock: TcpStream, peer: SocketAddr) -> Result<()> {
@@ -128,6 +132,8 @@ async fn session(state: State, sock: TcpStream, peer: SocketAddr) -> Result<()> 
         next_file: 1,
         meta: None,
         refresh: Arc::new(Notify::new()),
+        can_record: true,
+        user_login: false,
     };
     tracing::debug!("htsp: connection from {peer}");
     loop {
@@ -185,11 +191,13 @@ impl Session {
         let Ok(tokens) = self.state.db.tokens().await else {
             return;
         };
+        let user = m.get_str("username").unwrap_or("");
         for t in tokens.into_iter().filter(|t| t.enabled) {
             let mut h = Sha1::new();
             h.update(t.token.as_bytes());
             h.update(self.challenge);
-            if h.finalize().as_slice() == digest {
+            // like tvheadend: login + password (see auth::login_matches for old setups)
+            if h.finalize().as_slice() == digest && crate::auth::login_matches(&t, user) {
                 let cidr_ok = t.allow_cidrs.trim().is_empty()
                     || crate::settings::parse_cidrs(&t.allow_cidrs)
                         .map(|n| crate::settings::ip_in(&n, self.ip))
@@ -197,6 +205,8 @@ impl Session {
                 if cidr_ok {
                     tracing::info!(target: "access", "HTSP: token “{}” accepted from {} ({})", t.name, self.ip, self.client.trim());
                     crate::auth::touch_token(&self.state, &t, self.ip).await;
+                    self.can_record = t.can_record;
+                    self.user_login = t.is_user();
                     self.access = Access::Token(t.token);
                 } else {
                     tracing::warn!(target: "access", "HTSP: token “{}” not allowed from {}", t.name, self.ip);
@@ -270,6 +280,27 @@ impl Session {
         }
         if !self.allowed() {
             return Ok(Msg::new().int("noaccess", 1).str("error", "No access"));
+        }
+        if !self.can_record
+            && matches!(
+                method,
+                "addDvrEntry"
+                    | "updateDvrEntry"
+                    | "cancelDvrEntry"
+                    | "stopDvrEntry"
+                    | "deleteDvrEntry"
+                    | "addAutorecEntry"
+                    | "updateAutorecEntry"
+                    | "deleteAutorecEntry"
+                    | "addTimerecEntry"
+                    | "updateTimerecEntry"
+                    | "deleteTimerecEntry"
+            )
+        {
+            tracing::warn!(target: "access", "HTSP: {method} refused for {} – the account may not record", self.ip);
+            return Ok(Msg::new()
+                .int("noaccess", 1)
+                .str("error", "This account may not record"));
         }
         let st = self.state.clone();
         Ok(match method {
@@ -360,6 +391,8 @@ impl Session {
             }
             "getTicket" => {
                 let ticket = match &self.access {
+                    // a TV user's password never goes into a URL: a ticket for it
+                    Access::Token(t) if self.user_login => crate::auth::issue_ticket(t),
                     Access::Token(t) => t.clone(),
                     _ => String::new(),
                 };

@@ -107,6 +107,26 @@ macro_rules! guard {
     }};
 }
 
+/// Like `guard!`, for requests that change recordings: the account must be allowed to record.
+macro_rules! guard_rec {
+    ($state:expr, $peer:expr, $headers:expr, $q:expr, $body:expr) => {{
+        let p = Params::new($q, &$body);
+        match public::access(&$state, $peer, &$headers, &p.stream_query()).await {
+            Err(r) => return r,
+            Ok(ctx) if !ctx.access.may_record() => {
+                tracing::warn!(target: "access", "recording refused for {} – the account may not record", ctx.access.who());
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(json!({"error": "this account may not record"})),
+                )
+                    .into_response();
+            }
+            Ok(_) => {}
+        }
+        p
+    }};
+}
+
 fn base_url(state: &State, peer: SocketAddr, headers: &HeaderMap) -> String {
     crate::auth::base_url(state, peer, headers)
 }
@@ -771,7 +791,7 @@ async fn dvr_create_by_event(
     RawQuery(q): RawQuery,
     body: Bytes,
 ) -> Response {
-    let p = guard!(state, peer, headers, q, body);
+    let p = guard_rec!(state, peer, headers, q, body);
     // event_id may be a number or a JSON list of numbers
     let ids: Vec<i64> = match p.get("event_id").map(serde_json::from_str::<Value>) {
         Some(Ok(Value::Array(a))) => a.iter().filter_map(|x| x.as_i64()).collect(),
@@ -809,7 +829,7 @@ async fn dvr_create(
     RawQuery(q): RawQuery,
     body: Bytes,
 ) -> Response {
-    let p = guard!(state, peer, headers, q, body);
+    let p = guard_rec!(state, peer, headers, q, body);
     let Some(conf) = p
         .get("conf")
         .and_then(|c| serde_json::from_str::<Value>(c).ok())
@@ -873,7 +893,7 @@ async fn dvr_cancel(
     RawQuery(q): RawQuery,
     body: Bytes,
 ) -> Response {
-    let p = guard!(state, peer, headers, q, body);
+    let p = guard_rec!(state, peer, headers, q, body);
     for u in p.uuids() {
         if let Some(id) = rec_id(&u) {
             if !crate::recorder::stop_recording(&state, id) {
@@ -891,7 +911,7 @@ async fn dvr_remove(
     RawQuery(q): RawQuery,
     body: Bytes,
 ) -> Response {
-    let p = guard!(state, peer, headers, q, body);
+    let p = guard_rec!(state, peer, headers, q, body);
     for u in p.uuids() {
         if let Some(id) = rec_id(&u) {
             crate::recorder::stop_recording(&state, id);

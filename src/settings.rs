@@ -38,6 +38,10 @@ pub struct Settings {
     pub hls_segment_seconds: u32,
     /// Number of segments in the live playlist.
     pub hls_window: u32,
+    /// Low-latency HLS: 1-second segments (and keyframes every second when transcoding),
+    /// so players start sooner and stay ~2–3 s behind the broadcast instead of ~6–8 s.
+    /// Overrides `hls_segment_seconds`.
+    pub hls_low_latency: bool,
     /// Idle seconds after which an HLS session is closed.
     pub hls_idle_seconds: u32,
     /// How many seconds a tuner stays tuned after the last client leaves.
@@ -111,6 +115,7 @@ impl Default for Settings {
             session_hours: 24 * 14,
             hls_segment_seconds: 2,
             hls_window: 8,
+            hls_low_latency: true,
             hls_idle_seconds: 30,
             tuner_linger_seconds: 8,
             tuner_pid_filter: true,
@@ -145,6 +150,22 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Segment length the live HLS sessions use.
+    pub fn hls_segment(&self) -> f64 {
+        if self.hls_low_latency {
+            1.0
+        } else {
+            self.hls_segment_seconds as f64
+        }
+    }
+
+    /// Segments kept in a live playlist: at least ~10 s, so players that start a few
+    /// segments behind the live edge (VLC, TVs) still have room.
+    pub fn hls_window_len(&self) -> usize {
+        let min = (10.0 / self.hls_segment()).ceil() as usize;
+        (self.hls_window as usize).max(min)
+    }
+
     pub fn validate(&mut self) -> Result<(), String> {
         if !(1..=10).contains(&self.hls_segment_seconds) {
             return Err("HLS segment length must be 1–10 s".into());

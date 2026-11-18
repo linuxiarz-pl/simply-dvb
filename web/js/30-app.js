@@ -199,6 +199,8 @@
       $('#server-name').textContent = i.name;
     }).catch(function () {});
     api('GET', '/api/me').then(function (me) {
+      // not signed in: an answer, not an error (older servers answer 401, handled in api())
+      if (me && me.authenticated === false) { showLogin(); throw new Error('signed out'); }
       app.me = me;
       return window.SDVB_STORE.pull().then(function (changed) {
         // the profile has another language: reload once with it
@@ -463,9 +465,9 @@
           charts += chartCard(key, title, series, times, opts);
         }
         add('br', 'Multiplex bitrate', [{ name: 'bitrate', values: pick(TS, 'bitrate') }], { unit: 'bps', min: 0, floor: 1e6 });
-        add('sig', 'Signal strength', [{ name: '%', values: pick(TS, 'strength') }], { unit: '%', min: 0, max: 100 });
-        add('dbm', 'Signal level', [{ name: 'dBm', values: pick(TS, 'strength_dbm') }], { unit: 'dBm', auto: true, noArea: true });
-        add('snr', 'SNR', [{ name: 'SNR', values: pick(TS, 'snr') }], { unit: 'dB', min: 0, floor: 10 });
+        add('sig', 'Signal strength', [{ name: '%', values: pick(TS, 'strength'), color: 'var(--green)' }], { unit: '%', min: 0, max: 100 });
+        add('dbm', 'Signal level', [{ name: 'dBm', values: pick(TS, 'strength_dbm'), color: 'var(--green)' }], { unit: 'dBm', auto: true, noArea: true });
+        add('snr', 'SNR', [{ name: 'SNR', values: pick(TS, 'snr'), color: 'var(--blue)' }], { unit: 'dB', min: 0, floor: 10 });
         add('unc', 'Uncorrected blocks', [{ name: 'per 2 s', values: pick(TS, 'unc') }], { min: 0, floor: 1, bars: true });
         add('ber', 'Bit error rate (BER)', [{ name: 'BER', values: pick(TS, 'ber') }], { unit: 'ber', min: 0, floor: 1e-6, noArea: true });
         add('tserr', 'Stream errors', [{ name: 'CC', values: pick(TS, 'cc') }, { name: 'TEI', values: pick(TS, 'tei') }], { min: 0, floor: 1, bars: true });
@@ -538,6 +540,15 @@
     try { group = localStorage.getItem('sdvb-group') || ''; } catch (e) {}
     var wantProfile = 'auto';
     try { wantProfile = localStorage.getItem('sdvb-profile') || 'auto'; } catch (e) {}
+    var theatre = false;
+    try { theatre = localStorage.getItem('sdvb-theatre') === '1'; } catch (e) {}
+    $('.tv', view).classList.toggle('theatre', theatre);
+    function setTheatre(on) {
+      theatre = on;
+      $('.tv', view).classList.toggle('theatre', on);
+      try { localStorage.setItem('sdvb-theatre', on ? '1' : '0'); } catch (e) {}
+      if (app.player && app.player.setTheatre) app.player.setTheatre(on);
+    }
 
     function renderList() {
       var f = filter.toLowerCase();
@@ -587,11 +598,14 @@
         (nx ? '<div class="small muted" style="margin-top:8px">Next: <b>' + hm(nx.start) + '</b> ' + esc(nx.title) + '</div>' : '') +
         '</div><div class="actions" style="align-items:flex-start">' +
         (n && isAdmin() ? '<button class="btn" id="tv-rec">' + ico('record') + 'Record programme</button>' : '') +
+        (app.player ? '<button class="btn" id="tv-stop" title="S">' + ico('stop') + esc(T('Stop')) + '</button>' : '') +
         '<button class="btn" id="tv-pip" title="Picture-in-picture (P)">' + ico('pip') + 'PiP</button><button class="btn" id="tv-full" title="F">' + ico('fullscreen') + 'Fullscreen</button></div></div>';
       var r = $('#tv-rec');
       if (r) r.addEventListener('click', function () { api('POST', '/api/recordings', { event_id: n.id }).then(function () { toast('Recording scheduled: ' + n.title); }).catch(fail); });
       $('#tv-full').addEventListener('click', fullscreen);
       $('#tv-pip').addEventListener('click', pip);
+      var st = $('#tv-stop');
+      if (st) st.addEventListener('click', stop);
     }
 
     function renderDay() {
@@ -616,7 +630,7 @@
       var c = current;
       if (!c) return;
       var svc = c.service || {};
-      var profiles = [['auto', 'Automatic'], ['pass', 'Original'], ['aac', 'AAC audio'], ['h264', 'H.264 720p']];
+      var profiles = [['auto', 'Automatic'], ['pass', 'Original'], ['aac', 'AAC audio'], ['h264', 'H.264 720p'], ['h264_480', 'H.264 480p']];
       var noFfmpeg = app.info && app.info.ffmpeg === false;
       var caps = [svc.video].concat((svc.audio || []).map(function (a) { return a.replace(/ \(.*\)$/, ''); })).filter(function (x, i, a) { return x && a.indexOf(x) === i; });
       var capsHtml = caps.map(function (x) {
@@ -627,7 +641,7 @@
       $('#tv-tools').innerHTML = '<header><h2>Stream</h2><span class="pill">' + esc(svc.video || (c.kind === 'radio' ? 'radio' : '?')) + ' · ' + esc((svc.audio || []).join(', ') || '–') + '</span></header>' +
         '<div class="kv"><span>Mux</span><span>' + esc(c.mux || '–') + '</span><span>Profile</span><span><select id="tv-profile">' +
         profiles.map(function (p) {
-          var needs = noFfmpeg && (p[0] === 'aac' || p[0] === 'h264');
+          var needs = noFfmpeg && p[0] !== 'auto' && p[0] !== 'pass';
           return '<option value="' + p[0] + '"' + (p[0] === wantProfile ? ' selected' : '') + (needs ? ' disabled' : '') + '>' + esc(T(p[1])) + (needs ? ' – ' + esc(T('needs ffmpeg')) : '') + '</option>';
         }).join('') +
         '</select> <span class="muted small">active: <b id="tv-active-profile">' + esc(active || '') + '</b></span></span></div>' +
@@ -637,8 +651,8 @@
         '<div style="margin-top:10px" class="copy-row"><code>' + esc(location.origin + '/hls/' + c.id + '/index.m3u8') + '</code><button class="btn small" data-copy="hls">HLS</button></div>' +
         '<div class="copy-row"><code>' + esc(location.origin + '/stream/channelid/' + c.id + '?profile=pass') + '</code><button class="btn small" data-copy="ts">TS</button></div>' +
         '<div class="row" style="margin-top:6px"><a class="btn small" href="/playlist/channelid/' + c.id + '" download="' + esc(c.name) + '.m3u">' + ico('vlc') + 'VLC (.m3u)</a></div>' +
-        '<p class="hint">' + esc(T('Shortcuts: arrow up/down – channel, digits – number, F – fullscreen, P – picture-in-picture, M – mute, ? – help.')) + '</p>' +
-        '<p class="hint">The “Automatic” profile checks which codecs your browser supports (e.g. HEVC, AC-3) and enables ffmpeg transcoding when needed.</p>';
+        '<p class="hint">' + esc(T('Shortcuts: arrow up/down – channel, digits – number, F – fullscreen, T – theatre mode, P – picture-in-picture, M – mute, L – live, ? – help.')) + '</p>' +
+        '<p class="hint">The “Automatic” profile checks which codecs your browser supports (e.g. HEVC, AC-3) and enables ffmpeg transcoding when needed. It also lowers the quality (720p, 480p) when playback keeps stalling. Quality can be changed with the gear on the picture.</p>';
       $('#tv-profile').addEventListener('change', function (e) {
         wantProfile = e.target.value;
         try { localStorage.setItem('sdvb-profile', wantProfile); } catch (x) {}
@@ -675,11 +689,30 @@
         transcode: !(app.info && app.info.ffmpeg === false),
         vlcUrl: '/playlist/channelid/' + c.id,
         profile: wantProfile,
+        title: c.number + ' · ' + c.name,
+        subtitle: c.now ? hm(c.now.start) + '–' + hm(c.now.stop) + '  ' + c.now.title : '',
+        theatre: theatre,
+        onStop: stop,
+        onTheatre: setTheatre,
+        onChoose: function (p) {
+          wantProfile = p;
+          try { localStorage.setItem('sdvb-profile', p); } catch (x) {}
+          var s = $('#tv-profile');
+          if (s) s.value = p;
+        },
         onProfile: function (p) { var e = $('#tv-active-profile'); if (e) e.textContent = p; }
       });
       renderList(); renderInfo(); renderDay(); renderTools(app.player.profile);
     }
 
+    /** Stops playback: the stream ends at once (the tuner is freed for others), Play starts it again. */
+    function stop() {
+      if (!app.player) return;
+      if (document.fullscreenElement) document.exitFullscreen();
+      app.player.destroy();
+      app.player = null;
+      if (current) select(current.id);
+    }
     function fullscreen() {
       var box = $('#tv-player');
       if (document.fullscreenElement) document.exitFullscreen(); else if (box && box.requestFullscreen) box.requestFullscreen();
@@ -715,8 +748,11 @@
       else if (k === 'ArrowDown' || k === 'PageDown') { zap(1); e.preventDefault(); }
       else if (k === 'f' || k === 'F') fullscreen();
       else if (k === 'p' || k === 'P') pip();
+      else if (k === 's' || k === 'S') stop();
+      else if (k === 't' || k === 'T') setTheatre(!theatre);
+      else if ((k === 'l' || k === 'L') && app.player && app.player.goLive) app.player.goLive();
       else if ((k === 'm' || k === 'M') && v) { v.muted = !v.muted; osd(T(v.muted ? 'Sound off' : 'Sound on'), v.muted ? 'mute' : 'volume'); }
-      else if (k === ' ' && v) { if (v.paused) v.play(); else v.pause(); e.preventDefault(); }
+      else if ((k === ' ' || k === 'k' || k === 'K') && app.player && app.player.togglePlay) { app.player.togglePlay(); e.preventDefault(); }
       else if (k === '?') shortcutsHelp();
       else if (/^[0-9]$/.test(k)) {
         digits += k;
@@ -730,7 +766,7 @@
       }
     }
     function shortcutsHelp() {
-      modal('Keyboard shortcuts', '<div class="kv">' + [['Arrow up / down', 'Previous / next channel'], ['0–9', 'Select channel by number'], ['F', 'Fullscreen'], ['P', 'Picture-in-picture'], ['M', 'Mute'], ['Space', 'Pause / resume'], ['?', 'This help']].map(function (x) {
+      modal('Keyboard shortcuts', '<div class="kv">' + [['Arrow up / down', 'Previous / next channel'], ['0–9', 'Select channel by number'], ['F', 'Fullscreen'], ['T', 'Theatre mode'], ['P', 'Picture-in-picture'], ['M', 'Mute'], ['Space / K', 'Pause / resume'], ['L', 'Jump to the live broadcast'], ['S', 'Stop'], ['?', 'This help']].map(function (x) {
         return '<span>' + esc(x[0]) + '</span><span>' + esc(x[1]) + '</span>';
       }).join('') + '</div>');
     }
@@ -755,6 +791,7 @@
         channels = list;
         if (current) current = channels.filter(function (x) { return x.id === current.id; })[0] || current;
         renderList(); renderInfo();
+        if (current && app.player && app.player.setTitle) app.player.setTitle(current.number + ' · ' + current.name, current.now ? hm(current.now.start) + '–' + hm(current.now.stop) + '  ' + current.now.title : '');
       }).catch(function () {});
     }, 60000));
   }
@@ -960,7 +997,7 @@
         list.map(function (c) {
           var s = c.service || {};
           var pr = problem(c);
-          return '<tr data-id="' + c.id + '" draggable="' + (isAdmin() ? 'true' : 'false') + '"' + (c.enabled ? '' : ' class="off"') + '><td class="drag">' + ico('grip') + '</td><td class="num">' + c.number + '</td><td>' + logo(c) + '</td><td><b>' + esc(c.name) + '</b>' +
+          return '<tr data-id="' + c.id + '" draggable="' + (isAdmin() ? 'true' : 'false') + '"' + (c.enabled ? '' : ' class="off"') + '><td class="drag">' + ico('grip') + '</td><td class="num">' + (isAdmin() ? '<input class="num-in mono" type="number" min="1" max="99999" value="' + c.number + '" data-num="' + c.id + '" title="' + esc(T('Type a number and press Enter: the channel moves there, the following ones move down by one up to the first free number')) + '">' : c.number) + '</td><td>' + logo(c) + '</td><td><b>' + esc(c.name) + '</b>' +
             (pr ? ' <span class="pill err">' + esc(T(pr)) + '</span>' : '') + (!pr && unknownStreams(c) ? ' <span class="pill" title="' + esc(T('The scan did not see this service\'s stream list in time. It is filled in when the channel is played or with “Detect streams”.')) + '">' + esc(T('streams unknown')) + '</span>' : '') + (s.scrambled ? ' <span class="pill warn">scrambled</span>' : '') + (c.kind === 'radio' ? ' <span class="pill">radio</span>' : '') + '</td><td>' + esc(c.grp) + '</td>' +
             '<td class="small mono">' + esc([s.video].concat(s.audio || []).filter(Boolean).join(' · ')) + '</td><td class="small muted">' + esc(c.mux || '') + '</td>' +
             '<td class="small">' + (c.now ? esc(c.now.title) : '<span class="muted">–</span>') + '</td>' +
@@ -983,12 +1020,36 @@
       });
       $$('[data-shcopy]').forEach(function (b) { b.addEventListener('click', function () { copy(location.origin + '/watch/' + b.getAttribute('data-shcopy')); }); });
       $$('[data-edit]').forEach(function (b) { b.addEventListener('click', function () { editChannel(channels.filter(function (c) { return c.id === +b.getAttribute('data-edit'); })[0]); }); });
+      // inline number: Enter (or leaving the field) puts the channel under that number
+      $$('[data-num]').forEach(function (inp) {
+        var id = +inp.getAttribute('data-num'), was = inp.value;
+        function save() {
+          var n = parseInt(inp.value, 10);
+          if (!n || String(n) === was) { inp.value = was; return; }
+          inp.disabled = true;
+          api('POST', '/api/channels/' + id + '/move', { number: n }).then(function () {
+            toast(T('Channel moved to number') + ' ' + n);
+            reload().then(function () {
+              var row = $('#ch-table tr[data-id="' + id + '"]');
+              if (row) { row.scrollIntoView({ block: 'center' }); row.classList.add('flash'); }
+            });
+          }).catch(function (e) { inp.disabled = false; inp.value = was; fail(e); });
+        }
+        inp.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') { e.preventDefault(); inp.blur(); }
+          if (e.key === 'Escape') { inp.value = was; inp.blur(); }
+        });
+        inp.addEventListener('blur', save);
+        // the row is draggable: let the field be selected and typed in
+        inp.addEventListener('mousedown', function (e) { e.stopPropagation(); });
+        inp.addEventListener('dragstart', function (e) { e.preventDefault(); e.stopPropagation(); });
+      });
       // drag and drop
       var dragId = null;
       $$('#ch-table tr[data-id]').forEach(function (tr) {
         tr.addEventListener('dragstart', function (e) { dragId = +tr.getAttribute('data-id'); tr.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; });
         tr.addEventListener('dragend', function () { tr.classList.remove('dragging'); $$('.drop-target').forEach(function (x) { x.classList.remove('drop-target'); }); });
-        tr.addEventListener('dragover', function (e) { e.preventDefault(); $$('.drop-target').forEach(function (x) { x.classList.remove('drop-target'); }); tr.classList.add('drop-target'); });
+        tr.addEventListener('dragover', function (e) { e.preventDefault(); $$('.drop-target').forEach(function (x) { x.classList.remove('drop-target'); }); tr.classList.add('drop-target'); dragScroll(e.clientY); });
         tr.addEventListener('drop', function (e) {
           e.preventDefault();
           var target = +tr.getAttribute('data-id');
@@ -999,6 +1060,20 @@
         });
       });
     }
+    // long lists: scroll the page while dragging near the top or bottom edge
+    var scrollTimer = null, scrollDir = 0;
+    function dragScroll(y) {
+      var edge = 80, h = window.innerHeight;
+      scrollDir = y < edge ? -1 : y > h - edge ? 1 : 0;
+      if (scrollDir && !scrollTimer) {
+        scrollTimer = setInterval(function () {
+          if (!scrollDir) { clearInterval(scrollTimer); scrollTimer = null; return; }
+          window.scrollBy(0, scrollDir * 18);
+        }, 16);
+      }
+    }
+    document.addEventListener('dragend', function () { scrollDir = 0; });
+    document.addEventListener('drop', function () { scrollDir = 0; });
     function editChannel(c) {
       api('GET', '/api/services').then(function (services) {
         var body = modal('Channel: ' + c.name,
@@ -1415,83 +1490,164 @@
   }
 
   // ------------------------------------------------------------ ACCESS
-  function pageAccess(view) {
-    view.innerHTML = head('Security', 'Access & sharing', 'Playlists for TVs, tokens, access control (ACL) and panel accounts.') +
-      '<div class="panel"><header><h2>Playlists & EPG</h2></header><div id="links"></div></div>' +
-      '<div class="grid g2" style="margin-top:10px"><div class="panel"><header><h2>Access tokens</h2>' + (isAdmin() ? '<span class="row"><button class="btn small" id="tok-pair">' + esc(T('Pair a TV')) + '</button><button class="btn small" id="tok-add">+ New token</button></span>' : '') + '</header><div id="tokens"></div>' +
-      '<p class="hint">A token allows playing streams from outside the local network (e.g. a TV at your family’s place). It can be limited to selected addresses/networks.</p></div>' +
-      '<div class="panel"><header><h2>Panel users</h2>' + (isAdmin() ? '<button class="btn small" id="usr-add">+ New user</button>' : '') + '</header><div id="users"></div>' +
-      '<div class="row" style="margin-top:10px"><button class="btn small" id="pw-change">Change my password</button></div></div></div>' +
-      '<div class="panel" id="account" style="margin-top:10px"></div>' +
-      (isAdmin() ? '<div class="panel"><header><h2>Access control (ACL)</h2><button class="btn small primary" id="acl-save">Save ACL</button></header><div class="form-grid" id="acl"></div></div>' : '');
+  function pageAccess(view, args) {
+    var SECTIONS = [['links', 'Playlists & EPG'], ['tokens', 'Access tokens'], ['users', 'TV users']].concat(isAdmin() ? [['acl', 'Access control (ACL)']] : []);
+    var sec = SECTIONS.some(function (x) { return x[0] === (args || [])[0]; }) ? args[0] : 'links';
+    view.innerHTML = head('Security', 'Access & sharing', 'How TVs and apps reach the channels: playlists, tokens and access control. Panel accounts are in Settings › Panel access.') +
+      '<div class="tabs set-tabs" id="acc-tabs">' + SECTIONS.map(function (x) { return '<button data-sec="' + x[0] + '"' + (x[0] === sec ? ' class="active"' : '') + '>' + esc(T(x[1])) + '</button>'; }).join('') + '</div>' +
+      '<div class="panel" data-sec="links"><header><h2>Playlists & EPG</h2></header><div id="links"></div></div>' +
+      '<div class="panel" data-sec="tokens"><header><h2>' + esc(T('Access tokens')) + '</h2>' + (isAdmin() ? '<span class="row"><button class="btn small" id="tok-pair">' + esc(T('Pair a TV')) + '</button><button class="btn small" id="tok-add">' + esc(T('+ New token')) + '</button></span>' : '') + '</header><div id="tokens"></div>' +
+      '<p class="hint">' + esc(T('A token alone opens access – in playlist and EPG links (?token=, ?auth=) or as the password with any user name (HTSP, HTTP). Pairing a TV with its QR code creates one. Useful from outside the open local network; it can be limited to networks and to watching only.')) + '</p></div>' +
+      '<div class="panel" data-sec="users"><header><h2>' + esc(T('TV users')) + '</h2>' + (isAdmin() ? '<button class="btn small" id="usr-tv-add">' + esc(T('+ New TV user')) + '</button>' : '') + '</header><div id="tvusers"></div>' +
+      '<p class="hint">' + esc(T('Login and password for TVs and apps, like tvheadend users: both are needed to sign in over HTSP (Kodi, TVHClient, simply-tv) or HTTP Basic. Streams opened after an HTSP sign-in get short-lived tickets, so the password never appears in a URL. Panel accounts are separate – Settings › Panel access.')) + '</p></div>' +
+      (isAdmin() ? '<div class="panel" data-sec="acl"><header><h2>Access control (ACL)</h2><button class="btn small primary" id="acl-save">Save ACL</button></header><div class="form-grid" id="acl"></div></div>' : '');
+    function showSection() {
+      $$('[data-sec]', view).forEach(function (el) {
+        if (el.parentNode && el.parentNode.id === 'acc-tabs') el.classList.toggle('active', el.getAttribute('data-sec') === sec);
+        else el.classList.toggle('hidden', el.getAttribute('data-sec') !== sec);
+      });
+    }
+    $$('#acc-tabs button', view).forEach(function (b) {
+      b.addEventListener('click', function () {
+        sec = b.getAttribute('data-sec');
+        history.replaceState(null, '', '#/access/' + sec);
+        showSection();
+      });
+    });
+    showSection();
 
     function links() {
       api('GET', '/api/links').then(function (r) {
+        // Panel links (M3U, HLS, EPG) use the address this panel is open at – scheme and
+        // host as the browser sees them (e.g. https behind a reverse proxy / vhost).
+        // TVH links stay on the stream port, which is plain http.
+        var panel = function (u) {
+          try { var x = new URL(u); return location.origin + x.pathname + x.search; } catch (e) { return u; }
+        };
+        if (!r.public_url) r.links.forEach(function (l) { l.m3u = panel(l.m3u); l.m3u_hls = panel(l.m3u_hls); l.epg = panel(l.epg); });
         var portNote = r.stream_port && !r.stream_port_active
           ? '<div class="notice">' + esc(T('Stream port') + ' ' + r.stream_port + ' ' + T('is still taken (tvheadend?). The links below use the panel port; simply-dvb takes the stream port over automatically once it is free.')) + '</div>'
           : '';
         $('#links').innerHTML = portNote + '<p class="hint">Default M3U format: <b>' + esc(r.default_format.toUpperCase()) + '</b> (change it in Settings). Add <code>&format=hls</code> or <code>&format=ts</code>, and for transcoding <code>&profile=aac</code> / <code>&profile=h264</code>.</p>' +
-          r.links.map(function (l) {
-            return '<div style="margin-top:10px"><div class="label">' + esc(l.name) + '</div>' +
+          r.links.map(function (l, i) {
+            // the local network first and open; per-token links folded (there can be many)
+            var inner = '' +
               '<div class="copy-row"><span class="pill acc">M3U</span><code>' + esc(l.m3u) + '</code><button class="btn small" data-c>Copy</button></div>' +
               '<div class="copy-row"><span class="pill blue">HLS</span><code>' + esc(l.m3u_hls) + '</code><button class="btn small" data-c>Copy</button></div>' +
               (FAV.list().length ? '<div class="copy-row"><span class="pill acc">' + ico('starOn') + 'M3U</span><code>' + esc(l.m3u + (l.m3u.indexOf('?') >= 0 ? '&' : '?') + 'channels=' + FAV.list().join(',')) + '</code><button class="btn small" data-c>Copy</button></div>' : '') +
               '<div class="copy-row"><span class="pill ok">EPG</span><code>' + esc(l.epg) + '</code><button class="btn small" data-c>Copy</button></div>' +
               '<div class="copy-row"><span class="pill warn">TVH</span><code>' + esc(l.tvh_playlist) + '</code><button class="btn small" data-c>Copy</button></div>' +
-              '<div class="copy-row"><span class="pill warn">TVH</span><code>' + esc(l.tvh_xmltv) + '</code><button class="btn small" data-c>Copy</button></div></div>';
+              '<div class="copy-row"><span class="pill warn">TVH</span><code>' + esc(l.tvh_xmltv) + '</code><button class="btn small" data-c>Copy</button></div>';
+            return i === 0 ? '<div style="margin-top:10px"><div class="label">' + esc(T(l.name)) + '</div>' + inner + '</div>'
+              : '<details class="link-group"><summary><span class="label">' + esc(l.name) + '</span></summary>' + inner + '</details>';
           }).join('') +
           (r.htsp_port ? '<div style="margin-top:14px"><div class="label">HTSP</div><div class="copy-row"><span class="pill ok">HTSP</span><code>' + esc(location.hostname + ':' + r.htsp_port) + '</code><button class="btn small" data-c>Copy</button>' +
             (r.htsp_port_active ? '' : ' <span class="pill warn">' + esc(T('port taken (tvheadend?)')) + '</span>') + '</div>' +
-            '<p class="hint">' + esc(T('For apps that speak tvheadend’s HTSP protocol (Kodi “Tvheadend HTSP Client”, TVHClient, PVR apps on Android/Sony TV): server = this address, HTSP port as above, HTTP port = the stream port. On the local network no login is needed; from elsewhere use any user name and an access token as the password.')) + '</p></div>' : '') +
+            '<p class="hint">' + esc(T('For apps that speak tvheadend’s HTSP protocol (Kodi “Tvheadend HTSP Client”, TVHClient, simply-tv, PVR apps on Android TV): server = this address, HTSP port as above, HTTP port = the stream port. On the open local network no login is needed; from elsewhere use the login and password of a client account.')) + '</p></div>' : '') +
           '<p class="hint" style="margin-top:12px">' + esc(T('TVH = tvheadend-compatible URLs (stream port, 9981 by default): /playlist, /xmltv/channels, /stream/channelid/<id>, /imagecache/<id>, auth= / ticket= parameters and HTTP Basic login. An app configured for tvheadend works after changing just the server address.')) + '</p>';
         $$('[data-c]', $('#links')).forEach(function (b) { b.addEventListener('click', function () { copy(b.parentNode.querySelector('code').textContent); }); });
       }).catch(fail);
     }
+    /** Access tokens (the token alone opens access) and TV users (login + password). */
     function tokens() {
-      if (!isAdmin()) { $('#tokens').innerHTML = '<div class="muted">Administrators only.</div>'; return; }
-      api('GET', '/api/tokens').then(function (list) {
-        $('#tokens').innerHTML = list.length ? '<table><thead><tr><th>Name</th><th>Networks</th><th>Last used</th><th>Active</th><th></th></tr></thead><tbody>' + list.map(function (t) {
-          return '<tr><td><b>' + esc(t.name) + '</b><div class="small mono muted">' + esc(t.token.slice(0, 6)) + '…</div></td><td class="small mono">' + esc(t.allow_cidrs || 'all') + '</td><td class="small mono">' + dt(t.last_used) + (t.last_ip ? '<div class="muted">' + esc(t.last_ip) + '</div>' : '') + '</td>' +
-            '<td>' + sw(t.enabled, 'data-tok-en="' + t.id + '" data-tok=\'' + esc(JSON.stringify({ name: t.name, allow_cidrs: t.allow_cidrs })) + '\'') + '</td>' +
-            '<td class="actions-cell"><button class="btn small" data-tok-edit="' + t.id + '">Edit</button> <button class="btn small" data-tok-copy="' + esc(t.token) + '">Copy token</button> <button class="btn small danger" data-tok-del="' + t.id + '">Delete</button></td></tr>';
-        }).join('') + '</tbody></table>' : '<div class="empty">No tokens.</div>';
-        $$('[data-tok-copy]').forEach(function (b) { b.addEventListener('click', function () { copy(b.getAttribute('data-tok-copy')); }); });
-        $$('[data-tok-edit]').forEach(function (b) {
+      if (!isAdmin()) { ['#tokens', '#tvusers'].forEach(function (s) { var e = $(s); if (e) e.innerHTML = '<div class="muted">' + esc(T('Administrators only.')) + '</div>'; }); return; }
+      api('GET', '/api/tokens').then(function (all) {
+        var toks = all.filter(function (t) { return t.kind !== 'user'; });
+        var users = all.filter(function (t) { return t.kind === 'user'; });
+        var byId = function (id) { return all.filter(function (x) { return String(x.id) === String(id); })[0]; };
+        var secret = function (t) {
+          return '<span class="pw-mask mono small" data-pw-id="' + t.id + '">••••••••</span> <button class="btn small ghost" data-pw-show="' + t.id + '">' + esc(T('Show')) + '</button> <button class="btn small ghost" data-pw-copy="' + t.id + '">' + esc(T('Copy')) + '</button>';
+        };
+        var common = function (t) {
+          return '<td class="small mono">' + esc(t.allow_cidrs || T('all')) + '</td>' +
+            '<td>' + (t.can_record ? '<span class="pill ok">' + esc(T('yes')) + '</span>' : '<span class="pill">' + esc(T('no')) + '</span>') + '</td>' +
+            '<td class="small mono">' + dt(t.last_used) + (t.last_ip ? '<div class="muted">' + esc(t.last_ip) + '</div>' : '') + '</td>' +
+            '<td>' + sw(t.enabled, 'data-tok-en="' + t.id + '"') + '</td>' +
+            '<td class="actions-cell"><button class="btn small" data-tok-edit="' + t.id + '">' + esc(T('Edit')) + '</button> <button class="btn small danger" data-tok-del="' + t.id + '">' + esc(T('Delete')) + '</button></td>';
+        };
+        var head = '<th>' + esc(T('Networks')) + '</th><th>' + esc(T('Recording')) + '</th><th>' + esc(T('Last used')) + '</th><th>' + esc(T('Active')) + '</th><th></th>';
+        $('#tokens').innerHTML = toks.length ? '<div class="table-wrap"><table><thead><tr><th>' + esc(T('Name')) + '</th><th>' + esc(T('Token')) + '</th>' + head + '</tr></thead><tbody>' +
+          toks.map(function (t) { return '<tr><td><b>' + esc(t.name) + '</b></td><td>' + secret(t) + '</td>' + common(t) + '</tr>'; }).join('') + '</tbody></table></div>'
+          : '<div class="empty">' + esc(T('No tokens yet. Pair a TV with its QR code or create a token.')) + '</div>';
+        $('#tvusers').innerHTML = users.length ? '<div class="table-wrap"><table><thead><tr><th>' + esc(T('Login')) + '</th><th>' + esc(T('Name')) + '</th><th>' + esc(T('Password')) + '</th>' + head + '</tr></thead><tbody>' +
+          users.map(function (t) { return '<tr><td class="mono"><b>' + esc(t.username || '') + '</b></td><td>' + esc(t.name) + '</td><td>' + secret(t) + '</td>' + common(t) + '</tr>'; }).join('') + '</tbody></table></div>'
+          : '<div class="empty">' + esc(T('No TV users yet.')) + '</div>';
+        $$('[data-pw-show]').forEach(function (b) {
           b.addEventListener('click', function () {
-            var t = list.filter(function (x) { return String(x.id) === b.getAttribute('data-tok-edit'); })[0];
-            if (!t) return;
-            var body = modal(T('Edit token'), '<div class="form-grid"><label class="full">' + esc(T('Name')) + '<input name="name"></label>' +
-              '<label class="full">' + esc(T('Allowed networks (optional)')) + '<input name="cidrs" placeholder="e.g. 83.1.2.3, 10.8.0.0/24, myhome.ddns.net"><span class="hint">' + esc(T('Where this token may be used from: networks, addresses or DDNS host names. Empty = from anywhere. The local network with token-free access stays open anyway.')) + '</span></label></div>' +
-              '<div class="modal-foot"><button class="btn primary" id="tok-upd">' + esc(T('Save')) + '</button></div>');
-            $('[name=name]', body).value = t.name;
-            $('[name=cidrs]', body).value = t.allow_cidrs || '';
-            $('#tok-upd', body).addEventListener('click', function () {
-              api('PUT', '/api/tokens/' + t.id, { name: $('[name=name]', body).value, allow_cidrs: $('[name=cidrs]', body).value, enabled: t.enabled })
-                .then(function () { closeModal(); toast(T('Token saved')); tokens(); links(); }).catch(fail);
-            });
+            var m = $('[data-pw-id="' + b.getAttribute('data-pw-show') + '"]');
+            var shown = m.getAttribute('data-shown') === '1';
+            m.textContent = shown ? '••••••••' : byId(b.getAttribute('data-pw-show')).token;
+            m.setAttribute('data-shown', shown ? '0' : '1');
+            b.textContent = T(shown ? 'Show' : 'Hide');
           });
         });
-        $$('[data-tok-del]').forEach(function (b) { b.addEventListener('click', function () { if (confirmBox('Delete the token? Devices using it will lose access.')) api('DELETE', '/api/tokens/' + b.getAttribute('data-tok-del')).then(function () { tokens(); links(); }).catch(fail); }); });
+        $$('[data-pw-copy]').forEach(function (b) { b.addEventListener('click', function () { copy(byId(b.getAttribute('data-pw-copy')).token); }); });
+        $$('[data-tok-edit]').forEach(function (b) { b.addEventListener('click', function () { var t = byId(b.getAttribute('data-tok-edit')); clientForm(t.kind === 'user' ? 'user' : 'token', t); }); });
+        $$('[data-tok-del]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var t = byId(b.getAttribute('data-tok-del'));
+            if (confirmBox(T(t.kind === 'user' ? 'Delete the user? Devices signed in with it lose access outside the open local network.' : 'Delete the token? Devices using it lose access outside the open local network.')))
+              api('DELETE', '/api/tokens/' + t.id).then(function () { tokens(); links(); }).catch(fail);
+          });
+        });
         $$('[data-tok-en]').forEach(function (i) {
-          i.addEventListener('change', function () { var d = JSON.parse(i.getAttribute('data-tok')); d.enabled = i.checked; api('PUT', '/api/tokens/' + i.getAttribute('data-tok-en'), d).then(function () { tokens(); links(); }).catch(fail); });
+          i.addEventListener('change', function () { api('PUT', '/api/tokens/' + i.getAttribute('data-tok-en'), { enabled: i.checked }).then(function () { tokens(); links(); }).catch(fail); });
         });
       }).catch(fail);
     }
-    function users() {
-      if (!isAdmin()) { $('#users').innerHTML = '<div class="muted">Signed in as ' + esc(app.me.username) + '.</div>'; return; }
-      api('GET', '/api/users').then(function (list) {
-        $('#users').innerHTML = '<table><thead><tr><th>Login</th><th>Role</th><th>Created</th><th></th></tr></thead><tbody>' + list.map(function (u) {
-          return '<tr><td><b>' + esc(u.username) + '</b>' + (u.id === app.me.id ? ' <span class="pill acc">you</span>' : '') + '</td><td><select data-role="' + u.id + '"' + (u.id === app.me.id ? ' disabled' : '') + '><option value="admin"' + (u.role === 'admin' ? ' selected' : '') + '>administrator</option><option value="viewer"' + (u.role === 'viewer' ? ' selected' : '') + '>viewer</option></select></td>' +
-            '<td class="small mono">' + dmy(u.created_at) + '</td><td class="actions-cell"><button class="btn small" data-pw="' + u.id + '">Password</button> ' + (u.id !== app.me.id ? '<button class="btn small danger" data-udel="' + u.id + '">Delete</button>' : '') + '</td></tr>';
-        }).join('') + '</tbody></table>';
-        $$('[data-role]').forEach(function (s) { s.addEventListener('change', function () { api('PUT', '/api/users/' + s.getAttribute('data-role'), { role: s.value }).then(function () { toast('Role changed'); }).catch(fail); }); });
-        $$('[data-udel]').forEach(function (b) { b.addEventListener('click', function () { if (confirmBox('Delete the user?')) api('DELETE', '/api/users/' + b.getAttribute('data-udel')).then(users).catch(fail); }); });
-        $$('[data-pw]').forEach(function (b) {
-          b.addEventListener('click', function () {
-            var pw = promptBox('New password (min. 8 characters):');
-            if (pw) api('PUT', '/api/users/' + b.getAttribute('data-pw'), { password: pw }).then(function () { toast('Password changed'); }).catch(fail);
-          });
-        });
+    /** New or edited token (kind 'token') or TV user (kind 'user'). */
+    function clientForm(kind, t) {
+      var isNew = !t, user = kind === 'user';
+      var title = user ? (isNew ? 'New TV user' : 'Edit TV user') : (isNew ? 'New token' : 'Edit token');
+      var html = '<div class="form-grid">';
+      if (user) {
+        html += '<label>' + esc(T('Login')) + '<input name="login" autocomplete="off"></label>' +
+          '<label>' + esc(T('Name (optional)')) + '<input name="name" placeholder="' + esc(T('e.g. Kodi in the bedroom')) + '"></label>' +
+          '<label class="full">' + esc(T(isNew ? 'Password' : 'New password')) + '<span class="row"><input name="pw" autocomplete="new-password" placeholder="' + esc(T(isNew ? 'empty = generate a strong one' : 'empty = keep the current one')) + '" style="flex:1"><button class="btn small" type="button" id="cl-gen">' + esc(T('Generate')) + '</button></span><span class="hint">' + esc(T('At least 8 characters. Signing in needs both the login and the password (HTSP and HTTP), like a tvheadend user.')) + '</span></label>';
+      } else {
+        html += '<label class="full">' + esc(T('Name')) + '<input name="name" placeholder="' + esc(T('e.g. Living room TV')) + '"></label>' +
+          (isNew ? '' : '<div class="full"><label class="check"><input type="checkbox" name="regen"> ' + esc(T('Generate a new token (the old one stops working)')) + '</label></div>');
+      }
+      html += '<label class="full">' + esc(T('Allowed networks (optional)')) + '<input name="cidrs" placeholder="e.g. 83.1.2.3, 10.8.0.0/24, myhome.ddns.net"><span class="hint">' + esc(T('Where it may be used from: networks, addresses or DDNS host names. Empty = from anywhere. The open local network needs no login anyway.')) + '</span></label>' +
+        '<div class="full"><label class="check"><input type="checkbox" name="rec"> ' + esc(T('May schedule and delete recordings')) + '</label></div></div>' +
+        '<div class="modal-foot"><button class="btn primary" id="cl-save">' + esc(T(isNew ? 'Create' : 'Save')) + '</button></div>';
+      var body = modal(T(title), html);
+      if (user) $('[name=login]', body).value = t ? (t.username || '') : '';
+      $('[name=name]', body).value = t ? t.name : '';
+      $('[name=cidrs]', body).value = t ? (t.allow_cidrs || '') : '';
+      $('[name=rec]', body).checked = t ? !!t.can_record : true;
+      var gen = $('#cl-gen', body);
+      if (gen) gen.addEventListener('click', function () {
+        var a = new Uint8Array(16); crypto.getRandomValues(a);
+        var abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+        $('[name=pw]', body).value = Array.prototype.map.call(a, function (x) { return abc[x % abc.length]; }).join('');
+      });
+      $('#cl-save', body).addEventListener('click', function () {
+        var d = { name: $('[name=name]', body).value, allow_cidrs: $('[name=cidrs]', body).value, can_record: $('[name=rec]', body).checked };
+        if (isNew) d.kind = kind;
+        if (user) { d.username = $('[name=login]', body).value; var pw = $('[name=pw]', body).value; if (pw) d.password = pw; }
+        else if (!isNew && $('[name=regen]', body).checked) d.password = 'regenerate';
+        (isNew ? api('POST', '/api/tokens', d) : api('PUT', '/api/tokens/' + t.id, d)).then(function (r) {
+          closeModal(); tokens(); links();
+          if (isNew) clientReady(user, d.name || r.username, r.username, r.token);
+          else toast(T('Saved'));
+        }).catch(fail);
+      });
+    }
+    /** After creating: what the app needs, ready to copy. */
+    function clientReady(user, name, login, secret) {
+      api('GET', '/api/links').then(function (r) {
+        var rows = [['Server', location.hostname]];
+        if (user) { rows.push(['Login', login]); rows.push(['Password', secret]); } else rows.push(['Token', secret]);
+        if (r.htsp_port) rows.push(['HTSP port', String(r.htsp_port)]);
+        if (r.stream_port) rows.push(['HTTP port', String(r.stream_port)]);
+        var hint = user ? 'Enter the login and password in the app (Kodi “Tvheadend HTSP Client”, TVHClient, simply-tv…) – like a tvheadend user.'
+          : 'In simply-tv enter just the token (login empty). Other apps: any user name and the token as the password; playlists and EPG take it in the link (Playlists & EPG).';
+        var body = modal(T(user ? 'TV user ready' : 'Token ready') + ': ' + name, '<p class="hint">' + esc(T(hint)) + '</p>' +
+          rows.map(function (x) { return '<div class="copy-row"><span class="pill">' + esc(T(x[0])) + '</span><code>' + esc(x[1]) + '</code><button class="btn small" data-c>' + esc(T('Copy')) + '</button></div>'; }).join('') +
+          '<div class="modal-foot"><button class="btn primary" id="cl-ok">OK</button></div>');
+        $$('[data-c]', body).forEach(function (b) { b.addEventListener('click', function () { copy(b.parentNode.querySelector('code').textContent); }); });
+        $('#cl-ok', body).addEventListener('click', closeModal);
       }).catch(fail);
     }
     function aclResolved(m) {
@@ -1516,27 +1672,11 @@
         };
       }).catch(fail);
     }
-    links(); tokens(); users(); acl(); renderAccount();
-    $('#pw-change').addEventListener('click', function () {
-      var body = modal('Change password', '<div class="form-grid"><label class="full">Current password<input type="password" name="cur" autocomplete="current-password"></label><label class="full">New password<input type="password" name="new" autocomplete="new-password"></label></div><div class="modal-foot"><button class="btn primary" id="pw-save">Change</button></div>');
-      $('#pw-save', body).addEventListener('click', function () {
-        api('POST', '/api/me/password', { current: $('[name=cur]', body).value, new: $('[name=new]', body).value }).then(function () { toast('Password changed – please sign in again'); closeModal(); showLogin(); }).catch(fail);
-      });
-    });
+    links(); tokens(); acl();
     if (isAdmin()) {
       $('#tok-pair').addEventListener('click', function () { location.hash = '#/pair'; });
-      $('#tok-add').addEventListener('click', function () {
-        var body = modal('New token', '<div class="form-grid"><label class="full">Name<input name="name" placeholder="e.g. Living room Sony TV"></label><label class="full">Allowed networks (optional)<input name="cidrs" placeholder="e.g. 83.1.2.3, 10.8.0.0/24, myhome.ddns.net"></label></div><div class="modal-foot"><button class="btn primary" id="tok-save">Create</button></div>');
-        $('#tok-save', body).addEventListener('click', function () {
-          api('POST', '/api/tokens', { name: $('[name=name]', body).value, allow_cidrs: $('[name=cidrs]', body).value }).then(function () { closeModal(); tokens(); links(); }).catch(fail);
-        });
-      });
-      $('#usr-add').addEventListener('click', function () {
-        var body = modal('New user', '<div class="form-grid"><label>Login<input name="u" autocomplete="off"></label><label>Role<select name="r"><option value="viewer">viewer (watch only)</option><option value="admin">administrator</option></select></label><label class="full">Password<input type="password" name="p" autocomplete="new-password"></label></div><div class="modal-foot"><button class="btn primary" id="usr-save">Create</button></div>');
-        $('#usr-save', body).addEventListener('click', function () {
-          api('POST', '/api/users', { username: $('[name=u]', body).value, password: $('[name=p]', body).value, role: $('[name=r]', body).value }).then(function () { closeModal(); users(); }).catch(fail);
-        });
-      });
+      $('#tok-add').addEventListener('click', function () { clientForm('token', null); });
+      $('#usr-tv-add').addEventListener('click', function () { clientForm('user', null); });
     }
   }
 
@@ -1615,7 +1755,7 @@
       row('Interface scale', seg('scale', [[90, '90%'], [100, '100%'], [110, '110%'], [125, '125%']])) +
       row('Sidebar', seg('sidebar', [['hover', 'Expand on hover'], ['pinned', 'Always expanded']])) +
       row('Start page', seg('start', [['overview', 'Overview'], ['tv', 'TV'], ['epg', 'TV guide'], ['channels', 'Channels']])) +
-      row('Default player profile', '<div class="seg" id="pref-profile">' + [['auto', 'Automatic'], ['pass', 'Original'], ['aac', 'AAC audio'], ['h264', 'H.264 720p']].map(function (o) {
+      row('Default player profile', '<div class="seg" id="pref-profile">' + [['auto', 'Automatic'], ['pass', 'Original'], ['aac', 'AAC audio'], ['h264', 'H.264 720p'], ['h264_480', 'H.264 480p']].map(function (o) {
         return '<button data-p="' + o[0] + '"' + (profile === o[0] ? ' class="on"' : '') + '>' + esc(o[1]) + '</button>';
       }).join('') + '</div>') +
       row('EPG grid zoom', seg('epgZoom', [[3, 'Narrow'], [4, 'Normal'], [6, 'Wide']])) +
@@ -1722,8 +1862,8 @@
         '<span>' + esc(T('Stream errors')) + '</span><span class="mono">CC ' + act.ts.cc_errors + ' · TEI ' + act.ts.tei_errors + '</span>' +
         '<span>' + esc(T('Multiplex bitrate')) + '</span><span class="mono">' + bps(act.bitrate_bps) + '</span></div></div>' +
         '<div class="grid g2" style="margin-top:10px">' +
-        chartCard('sg-snr', 'SNR', [{ name: 'SNR', values: hist.snr }], hist.t, { unit: 'dB', min: 0, floor: 10, noArea: true }) +
-        chartCard('sg-str', 'Signal strength', [{ name: '%', values: hist.str }], hist.t, { unit: '%', min: 0, max: 100 }) + '</div>';
+        chartCard('sg-snr', 'SNR', [{ name: 'SNR', values: hist.snr, color: 'var(--blue)' }], hist.t, { unit: 'dB', min: 0, floor: 10, noArea: true }) +
+        chartCard('sg-str', 'Signal strength', [{ name: '%', values: hist.str, color: 'var(--green)' }], hist.t, { unit: '%', min: 0, max: 100 }) + '</div>';
     }
     function poll() {
       api('GET', '/api/adapters').then(function (list) {
@@ -1769,7 +1909,7 @@
         '<div class="form-grid" style="margin-top:12px"><label>' + esc(T('Token name')) + '<input id="pair-name" value="' + esc(p.device) + '"></label>' +
         '<label>' + esc(T('Allowed from (optional)')) + '<input id="pair-allow" placeholder="' + esc(T('e.g. 83.1.2.3, 10.8.0.0/24, myhome.ddns.net')) + '"></label></div>' +
         '<p class="hint">' + esc(T('Check that the code matches the one on the TV screen. The token can be disabled or deleted any time in Access.')) + '</p>' +
-        '<div class="modal-foot"><a class="btn" href="#/access">' + esc(T('Cancel')) + '</a><button class="btn primary" id="pair-ok">' + ico('check') + esc(T('Pair this TV')) + '</button></div>';
+        '<div class="modal-foot"><a class="btn" href="#/access/tokens">' + esc(T('Cancel')) + '</a><button class="btn primary" id="pair-ok">' + ico('check') + esc(T('Pair this TV')) + '</button></div>';
       $('#pair-ok').addEventListener('click', function () {
         $('#pair-ok').disabled = true;
         api('POST', '/api/pair/' + encodeURIComponent(code) + '/confirm', { name: $('#pair-name').value, allow_cidrs: $('#pair-allow').value }).then(function (r) {
@@ -1802,11 +1942,22 @@
           '<div class="bl-val mono">' + hours(r.seconds) + '</div><div class="bl-sub mono muted">' + r.sessions + ' ' + esc(T('sessions')) + ' · ' + bytes(r.bytes) + '</div></div>';
       }).join('') + '</div>' : '<div class="empty">' + esc(T('No viewing yet in this period.')) + '</div>') + '</div>';
     }
-    function columns(title, values, labels) {
+    /** Column chart with a time scale on the left and thinned-out labels below. */
+    function columns(title, values, labels, xTitle) {
       var max = Math.max.apply(null, values.concat([1]));
-      return '<div class="panel"><header><h2>' + esc(T(title)) + '</h2></header><div class="cols">' + values.map(function (v, i) {
-        return '<div class="col" title="' + esc(labels[i] + ': ' + hours(v)) + '"><i style="height:' + (v * 100 / max).toFixed(1) + '%"></i><span>' + esc(labels[i]) + '</span></div>';
-      }).join('') + '</div></div>';
+      // a round step so that two steps cover the highest column
+      var steps = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 432000, 864000];
+      var step = steps.filter(function (x) { return x * 2 >= max; })[0] || Math.ceil(max / 2);
+      var top = step * 2;
+      var every = Math.max(1, Math.ceil(values.length / 12));
+      return '<div class="panel"><header><h2>' + esc(T(title)) + '</h2></header>' +
+        '<div class="cchart"><div class="cc-y mono"><span>' + hours(top) + '</span><span>' + hours(step) + '</span><span>0</span></div>' +
+        '<div class="cc-plot"><div class="cc-grid"><i></i><i></i><i></i></div><div class="cols">' + values.map(function (v, i) {
+          return '<div class="col" title="' + esc(labels[i] + ': ' + hours(v)) + '"><i style="height:' + (v * 100 / top).toFixed(1) + '%"></i></div>';
+        }).join('') + '</div><div class="cc-x mono">' + labels.map(function (l, i) {
+          return '<span>' + (i % every === 0 ? esc(l) : '') + '</span>';
+        }).join('') + '</div></div></div>' +
+        '<div class="cc-caption small muted">' + esc(T(xTitle)) + ' · ' + esc(T('watch time')) + '</div></div>';
     }
     function load() {
       api('GET', '/api/stats/viewing?days=' + days).then(function (r) {
@@ -1822,8 +1973,8 @@
           '</div><div class="grid g2" style="margin-top:10px">' +
           barList('Most watched channels', r.channels, t.seconds) +
           '<div>' + barList('Viewers', r.users, t.seconds) + barList('Devices', r.devices, t.seconds) + '</div>' +
-          columns('Time of day', r.hours, hourLabels) +
-          (perDay.length > 1 ? columns('Per day', perDay.map(function (d) { return d.seconds; }), perDay.map(function (d) { return d.day.slice(5); })) : '') +
+          columns('Time of day', r.hours, hourLabels, 'hour of day') +
+          (perDay.length > 1 ? columns('Per day', perDay.map(function (d) { return d.seconds; }), perDay.map(function (d) { return d.day.slice(5); }), 'day') : '') +
           '</div>';
       }).catch(function (e) {
         $('#st-body').innerHTML = '<div class="panel"><div class="empty">' + esc(isAdmin() ? e.message : T('Administrators only.')) + '</div></div>';
@@ -1844,6 +1995,43 @@
     every(30000, load);
   }
 
+  /** Settings › Panel access: accounts that sign in to this panel, and their devices. */
+  function renderPanelAccess() {
+    renderUsers();
+    renderAccount();
+    $('#pw-change').addEventListener('click', function () {
+      var body = modal('Change password', '<div class="form-grid"><label class="full">Current password<input type="password" name="cur" autocomplete="current-password"></label><label class="full">New password<input type="password" name="new" autocomplete="new-password"></label></div><div class="modal-foot"><button class="btn primary" id="pw-save">Change</button></div>');
+      $('#pw-save', body).addEventListener('click', function () {
+        api('POST', '/api/me/password', { current: $('[name=cur]', body).value, new: $('[name=new]', body).value }).then(function () { toast('Password changed – please sign in again'); closeModal(); showLogin(); }).catch(fail);
+      });
+    });
+    if (isAdmin()) {
+      $('#usr-add').addEventListener('click', function () {
+        var body = modal('New user', '<div class="form-grid"><label>Login<input name="u" autocomplete="off"></label><label>Role<select name="r"><option value="viewer">viewer (watch only)</option><option value="admin">administrator</option></select></label><label class="full">Password<input type="password" name="p" autocomplete="new-password"></label></div><div class="modal-foot"><button class="btn primary" id="usr-save">Create</button></div>');
+        $('#usr-save', body).addEventListener('click', function () {
+          api('POST', '/api/users', { username: $('[name=u]', body).value, password: $('[name=p]', body).value, role: $('[name=r]', body).value }).then(function () { closeModal(); renderUsers(); }).catch(fail);
+        });
+      });
+    }
+  }
+
+  function renderUsers() {
+    if (!isAdmin()) { $('#users').innerHTML = '<div class="muted">Signed in as ' + esc(app.me.username) + '.</div>'; return; }
+    api('GET', '/api/users').then(function (list) {
+      $('#users').innerHTML = '<table><thead><tr><th>Login</th><th>Role</th><th>Created</th><th></th></tr></thead><tbody>' + list.map(function (u) {
+        return '<tr><td><b>' + esc(u.username) + '</b>' + (u.id === app.me.id ? ' <span class="pill acc">you</span>' : '') + '</td><td><select data-role="' + u.id + '"' + (u.id === app.me.id ? ' disabled' : '') + '><option value="admin"' + (u.role === 'admin' ? ' selected' : '') + '>administrator</option><option value="viewer"' + (u.role === 'viewer' ? ' selected' : '') + '>viewer</option></select></td>' +
+          '<td class="small mono">' + dmy(u.created_at) + '</td><td class="actions-cell"><button class="btn small" data-pw="' + u.id + '">Password</button> ' + (u.id !== app.me.id ? '<button class="btn small danger" data-udel="' + u.id + '">Delete</button>' : '') + '</td></tr>';
+      }).join('') + '</tbody></table>';
+      $$('[data-role]').forEach(function (s) { s.addEventListener('change', function () { api('PUT', '/api/users/' + s.getAttribute('data-role'), { role: s.value }).then(function () { toast('Role changed'); }).catch(fail); }); });
+      $$('[data-udel]').forEach(function (b) { b.addEventListener('click', function () { if (confirmBox('Delete the user?')) api('DELETE', '/api/users/' + b.getAttribute('data-udel')).then(renderUsers).catch(fail); }); });
+      $$('[data-pw]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var pw = promptBox('New password (min. 8 characters):');
+          if (pw) api('PUT', '/api/users/' + b.getAttribute('data-pw'), { password: pw }).then(function () { toast('Password changed'); }).catch(fail);
+        });
+      });
+    }).catch(fail);
+  }
   /** Your account: password and the browsers/devices signed in (admins: everybody's). */
   function renderAccount() {
     var box = $('#account');
@@ -1879,18 +2067,22 @@
   }
 
   function pageSettings(view, args) {
-    var SECTIONS = [['appearance', 'Appearance'], ['general', 'General'], ['streaming', 'Streaming'], ['epg', 'EPG & icons'], ['recording', 'Recording'], ['tuners', 'Scanning']].concat(isAdmin() ? [['maintenance', 'Backup & monitoring']] : []);
+    var SECTIONS = [['appearance', 'Appearance'], ['general', 'General'], ['streaming', 'Streaming'], ['epg', 'EPG & icons'], ['recording', 'Recording'], ['tuners', 'Scanning'], ['panel', 'Panel access']].concat(isAdmin() ? [['maintenance', 'Backup & monitoring']] : []);
     var sec = SECTIONS.some(function (x) { return x[0] === args[0]; }) ? args[0] : 'appearance';
     view.innerHTML = head('Configuration', 'Settings', 'Changes apply immediately (to new stream sessions).', isAdmin() ? '<button class="btn primary" id="set-save">Save settings</button>' : '') +
       '<div class="tabs set-tabs" id="set-tabs">' + SECTIONS.map(function (x) { return '<button data-sec="' + x[0] + '"' + (x[0] === sec ? ' class="active"' : '') + '>' + esc(T(x[1])) + '</button>'; }).join('') + '</div>' +
-      '<div class="panel" id="prefs" data-sec="appearance"></div><div id="set-body"></div>';
+      '<div class="panel" id="prefs" data-sec="appearance"></div>' +
+      '<div class="panel" data-sec="panel"><header><h2>Panel users</h2>' + (isAdmin() ? '<button class="btn small" id="usr-add">+ New user</button>' : '') + '</header><div id="users"></div>' +
+      '<div class="row" style="margin-top:10px"><button class="btn small" id="pw-change">Change my password</button></div>' +
+      '<p class="hint">' + esc(T('Accounts for this panel (administrators and viewers). TVs and apps use access tokens instead – see Access & sharing.')) + '</p></div>' +
+      '<div class="panel" id="account" data-sec="panel"></div><div id="set-body"></div>';
     function showSection() {
       $$('[data-sec]', view).forEach(function (el) {
         if (el.parentNode && el.parentNode.id === 'set-tabs') el.classList.toggle('active', el.getAttribute('data-sec') === sec);
         else el.classList.toggle('hidden', el.getAttribute('data-sec') !== sec);
       });
       var sv = $('#set-save');
-      if (sv) sv.classList.toggle('hidden', sec === 'appearance' || sec === 'maintenance');
+      if (sv) sv.classList.toggle('hidden', sec === 'appearance' || sec === 'maintenance' || sec === 'panel');
     }
     $$('#set-tabs button', view).forEach(function (b) {
       b.addEventListener('click', function () {
@@ -1900,6 +2092,7 @@
       });
     });
     renderPrefs();
+    renderPanelAccess();
     showSection();
     var cur = null;
     function field(name, label, type, hint, extra) {
@@ -1915,6 +2108,7 @@
         field('server_name', 'Server name') + field('public_url', 'Public URL (for links)', 'text', 'e.g. https://tv.example.com – empty = from the Host header') +
         field('session_hours', 'Panel session lifetime (h)', 'number') + '</div></div>' +
         '<div class="panel" data-sec="streaming"><header><h2>Streaming (HLS / TS)</h2></header><div class="form-grid">' +
+        field('hls_low_latency', 'Low latency (1-second segments)', 'bool', 'Players start sooner and stay about 2–3 s behind the broadcast. The segment length below is then ignored.') +
         field('hls_segment_seconds', 'HLS segment length (s)', 'number', 'Cut on keyframes – actual length depends on the broadcaster’s GOP') +
         field('hls_window', 'Segments in playlist', 'number') + field('hls_idle_seconds', 'Close idle HLS session after (s)', 'number') +
         field('tuner_linger_seconds', 'Keep tuner after last client (s)', 'number', 'Faster zapping between channels of the same mux') +
