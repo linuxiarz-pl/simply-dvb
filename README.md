@@ -136,6 +136,7 @@ After scanning and arranging the list you only need to change the server address
 | `/xmltv`, `/xmltv/channels` | same | channel ids = `tvg-id` from the playlist |
 | `/imagecache/<id>` | same | channel logo |
 | JSON API `/api/serverinfo`, `/api/channel/grid`, `/api/channeltag/grid`, `/api/epg/events/grid`, `/api/dvr/entry/*`, `/dvrfile/<uuid>` | same (on the stream port) | used by PVR Live, Sparkle TV and other Android TV “Live Channels” sources |
+| `/api/simply/lineup` | – (simply-dvb extension, stream port) | every enabled channel with the programme now and next, `on_air` (its multiplex is tuned right now – watching it needs no extra tuner), `recording`, plus `tuners: {total, free}`; used by the simply-tv home screens |
 | `?auth=<code>`, `?ticket=<ticket>`, HTTP Basic (login/password) | an access token as `auth`/`ticket` (or an HTSP ticket); Basic: any user name + a token, a TV user's login and password, or a panel user's | |
 | `?profile=pass`, `webtv-h264-aac-mpegts` … | `pass`; webtv profiles → `h264`; unknown → `pass` | |
 | port 9981 (HTTP) | **9981 – separate stream port** (no panel or API) | panel on **9980** |

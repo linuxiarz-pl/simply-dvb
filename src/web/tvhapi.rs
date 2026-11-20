@@ -32,6 +32,7 @@ pub fn routes() -> Router<State> {
         .route("/api/channeltag/list", any(tag_list))
         .route("/api/epg/events/grid", any(epg_grid))
         .route("/api/epg/events/load", any(epg_load))
+        .route("/api/simply/lineup", any(lineup))
         .route("/api/dvr/entry/grid", any(dvr_all))
         .route("/api/dvr/entry/grid_upcoming", any(dvr_upcoming))
         .route("/api/dvr/entry/grid_finished", any(dvr_finished))
@@ -349,6 +350,105 @@ fn event_json(
         });
     }
     v
+}
+
+/// Short programme entry of the lineup.
+fn lineup_event(e: &EpgEvent) -> Value {
+    let src = if e.summary.is_empty() {
+        &e.description
+    } else {
+        &e.summary
+    };
+    let mut summary: String = src.chars().take(280).collect();
+    if src.chars().count() > 280 {
+        summary.push('…');
+    }
+    json!({
+        "id": e.id,
+        "title": e.title,
+        "start": e.start,
+        "stop": e.stop,
+        "summary": summary,
+        "genre": e.genre,
+    })
+}
+
+/// `/api/simply/lineup` – simply-dvb extension for client home screens (simply-tv): every
+/// enabled channel with the programme now and next, whether it is on a multiplex a tuner has
+/// locked right now (watching or previewing it needs no extra tuner), whether it is being
+/// recorded, plus the number of idle tuners – all in one request.
+async fn lineup(
+    AxState(state): AxState<State>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Bytes,
+) -> Response {
+    let _p = guard!(state, peer, headers, q, body);
+    let t = now();
+    let channels = enabled_channels(&state).await;
+    let mux_of: HashMap<i64, i64> = state
+        .db
+        .services(None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.id, s.mux_id))
+        .collect();
+    let (total, free, locked) = state.tuners.summary();
+    let events = state
+        .db
+        .epg_range(None, t, t + 12 * 3600)
+        .await
+        .unwrap_or_default();
+    let mut by_channel: HashMap<i64, Vec<&EpgEvent>> = HashMap::new();
+    for e in &events {
+        let list = by_channel.entry(e.channel_id).or_default();
+        if list.len() < 2 {
+            list.push(e);
+        }
+    }
+    let recording: std::collections::HashSet<i64> = state
+        .db
+        .recordings()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.status == "recording")
+        .filter_map(|r| r.channel_id)
+        .collect();
+    let list: Vec<Value> = channels
+        .iter()
+        .map(|c| {
+            let evs = by_channel.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
+            // the first event may already be the next one when nothing is on air now
+            let (now_ev, next_ev) = match evs {
+                [a, b, ..] if a.start <= t => (Some(*a), Some(*b)),
+                [a, ..] if a.start <= t => (Some(*a), None),
+                [a, ..] => (None, Some(*a)),
+                [] => (None, None),
+            };
+            let mux = c.service_id.and_then(|s| mux_of.get(&s).copied());
+            json!({
+                "id": c.id,
+                "uuid": c.uuid(),
+                "number": c.number,
+                "name": c.name,
+                "icon": if c.icon.is_empty() { String::new() } else { format!("imagecache/{}", c.id) },
+                "group": c.grp,
+                "on_air": mux.is_some_and(|m| locked.contains(&m)),
+                "recording": recording.contains(&c.id),
+                "now": now_ev.map(lineup_event),
+                "next": next_ev.map(lineup_event),
+            })
+        })
+        .collect();
+    Json(json!({
+        "server_time": t,
+        "tuners": { "total": total, "free": free, "locked_muxes": locked.len() },
+        "channels": list,
+    }))
+    .into_response()
 }
 
 async fn epg_grid(

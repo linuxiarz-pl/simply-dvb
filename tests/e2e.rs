@@ -449,6 +449,14 @@ async fn full_flow() {
     assert!(epg["entries"].is_array(), "{epg}");
     assert!(epg["totalCount"].is_number());
     let _ = uuid;
+    // simply-tv home lineup: every enabled channel, tuner summary
+    let (st, body) = call(&stream_port, Method::GET, "/api/simply/lineup", "", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let lineup: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(lineup["channels"].as_array().unwrap().len(), 4, "{lineup}");
+    assert!(lineup["tuners"]["total"].is_number());
+    assert!(lineup["channels"][0]["on_air"].is_boolean());
+    assert_eq!(lineup["channels"][0]["uuid"], first["uuid"]);
     // the WAN side needs a token here too
     let wan_stream = web::stream_router(env.state.clone())
         .layer(MockConnectInfo(SocketAddr::from(([8, 8, 8, 8], 5000))));

@@ -1,6 +1,6 @@
 [package]
 name = "simply-dvb"
-version = "0.1.23"
+version = "0.1.24"
 edition = "2021"
 rust-version = "1.85"
 description = "simply-dvb - lightweight DVB-T/T2/C server: scanning, HLS, M3U, EPG/XMLTV, recording and a web panel"

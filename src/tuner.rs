@@ -344,6 +344,27 @@ impl TunerManager {
             .collect()
     }
 
+    /// Cheap tuner summary for client home screens: (enabled adapters, idle adapters, muxes
+    /// tuned and locked right now). Unlike [`status`](Self::status) it does not make the reader
+    /// threads poll the demodulator statistics more often.
+    pub fn summary(&self) -> (usize, usize, Vec<i64>) {
+        let slots = self.slots.lock().unwrap();
+        let (mut total, mut free, mut locked) = (0, 0, Vec::new());
+        for s in slots.iter().filter(|s| s.enabled.load(Ordering::Relaxed)) {
+            total += 1;
+            match s.active.lock().unwrap().as_ref() {
+                Some(a) => {
+                    if matches!(&*a.state.borrow(), TuneState::Locked) {
+                        locked.push(a.mux_id);
+                    }
+                }
+                None if !s.busy.load(Ordering::Relaxed) => free += 1,
+                None => {}
+            }
+        }
+        (total, free, locked)
+    }
+
     pub fn status(&self) -> Vec<SlotStatus> {
         // someone is looking at the signal: read the demodulator statistics often
         self.stats_seen.store(unix_now(), Ordering::Relaxed);

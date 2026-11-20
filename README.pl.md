@@ -136,6 +136,7 @@ VLC i telewizory. Po zeskanowaniu i ułożeniu listy wystarczy w aplikacji zmien
 | `/xmltv`, `/xmltv/channels` | to samo | identyfikatory kanałów = `tvg-id` z playlisty |
 | `/imagecache/<id>` | to samo | logo kanału |
 | JSON API `/api/serverinfo`, `/api/channel/grid`, `/api/channeltag/grid`, `/api/epg/events/grid`, `/api/dvr/entry/*`, `/dvrfile/<uuid>` | to samo (na porcie strumieni) | używa go PVR Live, Sparkle TV i inne źródła „Kanały na żywo” w Android TV |
+| `/api/simply/lineup` | – (rozszerzenie simply-dvb, port strumieni) | każdy włączony kanał z audycją teraz i potem, `on_air` (jego multipleks jest właśnie dostrojony – oglądanie nie zajmie dodatkowego tunera), `recording` oraz `tuners: {total, free}`; używa go ekran startowy simply-tv |
 | `?auth=<kod>`, `?ticket=<bilet>`, HTTP Basic (login/hasło) | token dostępu jako `auth`/`ticket` (albo bilet HTSP); Basic: dowolna nazwa + token, login i hasło użytkownika TV albo użytkownika panelu | |
 | `?profile=pass`, `webtv-h264-aac-mpegts` … | `pass`; profile webtv → `h264`; nieznane → `pass` | |
 | port 9981 (HTTP) | **9981 – osobny port strumieni** (bez panelu i API) | panel na **9980** |
