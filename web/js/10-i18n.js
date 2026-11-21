@@ -9,62 +9,84 @@
  * the server (GET/PUT /api/me/prefs) so language, theme and filters follow the account. */
 (function () {
   'use strict';
-  var SYNCED = ['sdvb-lang', 'sdvb-prefs', 'sdvb-chfilter', 'sdvb-group', 'sdvb-fav', 'sdvb-remind'];
+  var SYNCED = ['sdvb-lang', 'sdvb-prefs', 'sdvb-profile', 'sdvb-chfilter', 'sdvb-group', 'sdvb-fav', 'sdvb-remind'];
   var enabled = false;
+  var dirty = {};            // key -> true: changed here, not yet confirmed by the server
+  var queue = Promise.resolve();
+  function read(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
   function local() {
     var o = {};
-    SYNCED.forEach(function (k) {
-      var v = null;
-      try { v = localStorage.getItem(k); } catch (e) {}
-      if (v !== null) o[k] = v;
-    });
+    SYNCED.forEach(function (k) { var v = read(k); if (v !== null) o[k] = v; });
     return o;
   }
-  function push() {
-    if (!enabled) return;
-    try {
-      // keepalive: a language change reloads the page right away
-      fetch('/api/me/prefs', { method: 'PUT', keepalive: true, credentials: 'same-origin',
+  /* Sends only the given keys (null = removed); the server merges them into the profile,
+   * so a stale browser elsewhere cannot overwrite them. Requests go out one at a time. */
+  function send(keys) {
+    var body = {};
+    keys.forEach(function (k) { body[k] = read(k); });
+    queue = queue.then(function () {
+      return fetch('/api/me/prefs', { method: 'PUT', keepalive: true, credentials: 'same-origin',
         headers: { 'X-Requested-With': 'simply-dvb', 'Content-Type': 'application/json' },
-        body: JSON.stringify(local()) }).catch(function () {});
-    } catch (e) {}
+        body: JSON.stringify(body) })
+        .then(function (r) {
+          // confirmed unless changed again meanwhile
+          if (r.ok) keys.forEach(function (k) { if (body[k] === read(k)) delete dirty[k]; });
+        })
+        .catch(function () {});
+    });
+    return queue;
+  }
+  function push(k) {
+    dirty[k] = true;
+    if (enabled) send([k]);
+  }
+  function pull() {
+    // wait for our own writes first, so the answer already contains them
+    return queue.then(function () {
+      var pending = Object.keys(dirty);
+      return pending.length && enabled ? send(pending) : null;
+    }).then(function () {
+      return fetch('/api/me/prefs', { credentials: 'same-origin', headers: { 'X-Requested-With': 'simply-dvb' } });
+    })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (remote) {
+        enabled = true;
+        if (!remote) return [];
+        var keys = Object.keys(remote).filter(function (k) { return SYNCED.indexOf(k) >= 0; });
+        // a profile with nothing stored yet takes this device's settings
+        if (!keys.length) { var l = Object.keys(local()); if (l.length) send(l); return []; }
+        var changed = [], upload = [];
+        SYNCED.forEach(function (k) {
+          var cur = read(k);
+          if (dirty[k]) { upload.push(k); return; } // changed here and not saved yet: ours wins
+          var nv = Object.prototype.hasOwnProperty.call(remote, k) ? remote[k] : null;
+          if (nv !== cur) {
+            changed.push(k);
+            try { if (nv === null) localStorage.removeItem(k); else localStorage.setItem(k, nv); } catch (e) {}
+          }
+        });
+        if (upload.length) send(upload);
+        return changed;
+      })
+      .catch(function () { enabled = true; return []; });
   }
   window.SDVB_STORE = {
-    get: function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    get: read,
     set: function (k, v) {
       try { localStorage.setItem(k, v); } catch (e) {}
-      if (SYNCED.indexOf(k) >= 0) push();
+      if (SYNCED.indexOf(k) >= 0) push(k);
     },
     remove: function (k) {
       try { localStorage.removeItem(k); } catch (e) {}
-      if (SYNCED.indexOf(k) >= 0) push();
+      if (SYNCED.indexOf(k) >= 0) push(k);
     },
-    /** After login: takes the profile's settings (or uploads this device's ones when the
-     *  profile has none yet). Resolves to the list of keys that changed. */
-    pull: function () {
-      return fetch('/api/me/prefs', { credentials: 'same-origin', headers: { 'X-Requested-With': 'simply-dvb' } })
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (remote) {
-          enabled = true;
-          if (!remote) return [];
-          var keys = Object.keys(remote).filter(function (k) { return SYNCED.indexOf(k) >= 0; });
-          if (!keys.length) { push(); return []; }
-          var changed = [];
-          SYNCED.forEach(function (k) {
-            var cur = null;
-            try { cur = localStorage.getItem(k); } catch (e) {}
-            var nv = Object.prototype.hasOwnProperty.call(remote, k) ? remote[k] : null;
-            if (nv !== cur) {
-              changed.push(k);
-              try { if (nv === null) localStorage.removeItem(k); else localStorage.setItem(k, nv); } catch (e) {}
-            }
-          });
-          return changed;
-        })
-        .catch(function () { enabled = true; return []; });
-    },
+    /** After login, and whenever the panel comes back into view: takes the profile's
+     *  settings. Resolves to the list of keys that changed here. */
+    pull: pull,
+    /** True while signed in and mirroring to the profile. */
+    active: function () { return enabled; },
     /** On logout: stop mirroring until the next login. */
-    stop: function () { enabled = false; }
+    stop: function () { enabled = false; dirty = {}; }
   };
 })();
 

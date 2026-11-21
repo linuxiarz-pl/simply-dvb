@@ -35,10 +35,11 @@
 .player .badge { position: absolute; top: 10px; left: 10px; font: 10px var(--mono); letter-spacing: .1em; color: #fff; background: #c43c2acc; padding: 2px 7px; border-radius: 2px; pointer-events: none; }
 .spinner { width: 28px; height: 28px; border: 3px solid #fff3; border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.np { display: grid; grid-template-columns: 1fr auto; gap: 10px; }
+.np { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; }
+.np > div:first-child { min-width: 0; }
 .np h2 { font-size: 18px; }
 .np .time { font: 11px var(--mono); color: var(--muted); }
-.np .desc { color: var(--muted); font-size: 12px; margin-top: 6px; max-height: 7.5em; overflow: auto; white-space: pre-line; }
+.np .desc { color: var(--muted); font-size: 12px; margin-top: 6px; max-height: 7.5em; overflow-x: hidden; overflow-y: auto; white-space: pre-line; overflow-wrap: anywhere; }
 .day-list .ev { display: grid; grid-template-columns: 52px 1fr auto; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--row-line); align-items: center; }
 .day-list .ev.cur { color: var(--accent); }
 .day-list .ev.past { color: var(--subtle); }

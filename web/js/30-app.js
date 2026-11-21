@@ -215,6 +215,20 @@
       route();
     }).catch(function () {});
   }
+  // back to a tab left open: take what was changed on another device meanwhile
+  var lastPull = 0;
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState !== 'visible' || !window.SDVB_STORE.active() || Date.now() - lastPull < 15000) return;
+    lastPull = Date.now();
+    window.SDVB_STORE.pull().then(function (changed) {
+      if (!changed.length) return;
+      // a language change applies on the next page load, not in the middle of playback
+      if (changed.some(function (k) { return k !== 'sdvb-lang'; })) {
+        window.SDVB_PREFS.reload(); applyClock();
+        if (location.hash.indexOf('settings') >= 0) route();
+      }
+    });
+  });
   $('#login-form').addEventListener('submit', function (e) {
     e.preventDefault();
     var f = e.target;
@@ -655,7 +669,7 @@
         '<p class="hint">The “Automatic” profile checks which codecs your browser supports (e.g. HEVC, AC-3) and enables ffmpeg transcoding when needed. It also lowers the quality (720p, 480p) when playback keeps stalling. Quality can be changed with the gear on the picture.</p>';
       $('#tv-profile').addEventListener('change', function (e) {
         wantProfile = e.target.value;
-        try { localStorage.setItem('sdvb-profile', wantProfile); } catch (x) {}
+        SDVB_STORE.set('sdvb-profile', wantProfile);
         if (app.player) app.player.setProfile(wantProfile);
       });
       $$('[data-copy]', $('#tv-tools')).forEach(function (b) {
@@ -696,7 +710,7 @@
         onTheatre: setTheatre,
         onChoose: function (p) {
           wantProfile = p;
-          try { localStorage.setItem('sdvb-profile', p); } catch (x) {}
+          SDVB_STORE.set('sdvb-profile', p);
           var s = $('#tv-profile');
           if (s) s.value = p;
         },
@@ -1777,7 +1791,7 @@
     $$('[data-bool]', box).forEach(function (i) { i.addEventListener('change', function () { P.set(i.getAttribute('data-bool'), i.checked); applyClock(); }); });
     bindLang($('#pref-lang', box));
     $$('#pref-profile button', box).forEach(function (b) {
-      b.addEventListener('click', function () { try { localStorage.setItem('sdvb-profile', b.getAttribute('data-p')); } catch (e) {} renderPrefs(); });
+      b.addEventListener('click', function () { SDVB_STORE.set('sdvb-profile', b.getAttribute('data-p')); renderPrefs(); });
     });
     $('#prefs-reset', box).addEventListener('click', function () { P.reset(); applyClock(); renderPrefs(); toast('Interface preferences reset'); });
   }

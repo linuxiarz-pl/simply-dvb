@@ -622,22 +622,43 @@ pub async fn my_prefs(
     Ok(Json(v))
 }
 
+/// Merges the sent keys into the stored profile settings: a string sets a key, `null`
+/// removes it, keys not sent stay as they are. Devices send only what they changed, so a
+/// browser left open somewhere with old values cannot undo a change made on another one.
 pub async fn save_my_prefs(
     AxState(state): AxState<State>,
     Extension(CurrentUser(u)): Extension<CurrentUser>,
     Json(v): Json<serde_json::Map<String, Value>>,
 ) -> ApiResult<Value> {
     if v.len() > 32
-        || v.iter()
-            .any(|(k, x)| !k.starts_with("sdvb-") || k.len() > 40 || !x.is_string())
+        || v.iter().any(|(k, x)| {
+            !k.starts_with("sdvb-") || k.len() > 40 || !(x.is_string() || x.is_null())
+        })
     {
         return Err(ApiError::bad("unexpected preference keys"));
     }
-    let s = serde_json::to_string(&v).map_err(|e| ApiError::bad(e.to_string()))?;
+    let key = prefs_key(u.id);
+    let mut cur: serde_json::Map<String, Value> = state
+        .db
+        .get_setting(&key)
+        .await?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for (k, x) in v {
+        if x.is_null() {
+            cur.remove(&k);
+        } else {
+            cur.insert(k, x);
+        }
+    }
+    if cur.len() > 32 {
+        return Err(ApiError::bad("too many preference keys"));
+    }
+    let s = serde_json::to_string(&cur).map_err(|e| ApiError::bad(e.to_string()))?;
     if s.len() > 32 * 1024 {
         return Err(ApiError::bad("preferences too large"));
     }
-    state.db.set_setting(&prefs_key(u.id), &s).await?;
+    state.db.set_setting(&key, &s).await?;
     Ok(Json(json!({"ok": true})))
 }
 

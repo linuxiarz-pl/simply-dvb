@@ -39,6 +39,11 @@
   .page-head { margin-bottom: 12px; gap: 10px; }
   .page-head h1 { font-size: 21px; }
   .actions .btn { flex: 0 0 auto; }
+  /* TV: programme info on top, its buttons in one row below instead of a squeezed side column */
+  .np { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .np > .actions { flex-direction: row; flex-wrap: wrap; }
+  .np > .actions .btn { flex: 1 1 auto; justify-content: center; }
+  .np .desc { max-height: 9em; }
   .tabs { overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
   .tabs::-webkit-scrollbar { display: none; }
   .tabs button { white-space: nowrap; flex: 0 0 auto; }

@@ -194,6 +194,19 @@ async fn full_flow() {
     .await;
     let prefs = json_of(&env.lan, Method::GET, "/api/me/prefs", &c, None).await;
     assert_eq!(prefs["sdvb-fav"], "[1,2]");
+    // a second device sends only what it changed: the rest stays, null removes a key
+    json_of(
+        &env.lan,
+        Method::PUT,
+        "/api/me/prefs",
+        &c,
+        Some(json!({"sdvb-prefs": "{\"theme\":\"light\"}", "sdvb-fav": null})),
+    )
+    .await;
+    let prefs = json_of(&env.lan, Method::GET, "/api/me/prefs", &c, None).await;
+    assert_eq!(prefs["sdvb-lang"], "pl_PL");
+    assert_eq!(prefs["sdvb-prefs"], "{\"theme\":\"light\"}");
+    assert!(prefs.get("sdvb-fav").is_none());
     let sessions = json_of(&env.lan, Method::GET, "/api/me/sessions", &c, None).await;
     assert!(sessions
         .as_array()
