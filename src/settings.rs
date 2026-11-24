@@ -58,7 +58,7 @@ pub struct Settings {
     pub ffmpeg_h264_args: String,
 
     pub epg_ota_enabled: bool,
-    /// Interval in hours for walking all muxes to collect EPG (0 = disabled).
+    /// Interval in hours for walking muxes with enabled channels (0 = passive only).
     pub epg_grab_interval_hours: u32,
     /// Seconds spent collecting EPG on one mux.
     pub epg_grab_seconds: u32,
@@ -123,8 +123,8 @@ impl Default for Settings {
             ffmpeg_path: "ffmpeg".into(),
             ffmpeg_h264_args: "-vf yadif=0:-1:1,scale=-2:720 -c:v libx264 -preset veryfast -tune zerolatency -crf 23 -g 50 -bf 0 -pix_fmt yuv420p".into(),
             epg_ota_enabled: true,
-            epg_grab_interval_hours: 6,
-            epg_grab_seconds: 45,
+            epg_grab_interval_hours: 3,
+            epg_grab_seconds: 90,
             epg_keep_past_hours: 12,
             xmltv_sources: vec![],
             xmltv_interval_hours: 12,

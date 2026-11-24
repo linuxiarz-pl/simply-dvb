@@ -723,6 +723,18 @@ impl Db {
             .await?)
     }
 
+    /// Muxes whose EPG can be used by at least one enabled channel.
+    pub async fn epg_muxes(&self) -> Result<Vec<Mux>> {
+        Ok(sqlx::query_as(
+            "SELECT m.* FROM muxes m WHERE m.enabled = 1 AND EXISTS (
+                SELECT 1 FROM services s JOIN channels c ON c.service_id = s.id
+                WHERE s.mux_id = m.id AND c.enabled = 1
+            ) ORDER BY m.last_epg ASC, m.frequency_hz ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn mux(&self, id: i64) -> Result<Option<Mux>> {
         Ok(sqlx::query_as("SELECT * FROM muxes WHERE id = ?")
             .bind(id)
@@ -930,10 +942,10 @@ impl Db {
             .await?)
     }
 
-    /// (onid, ts_id, sid) -> channels mapping, for storing EPG from EIT.
-    pub async fn service_channel_map(&self) -> Result<Vec<(i64, i64, i64, i64)>> {
+    /// (onid, ts_id, sid, channel_id, mux_id) mapping, for storing EPG from EIT.
+    pub async fn service_channel_map(&self) -> Result<Vec<(i64, i64, i64, i64, i64)>> {
         Ok(sqlx::query_as(
-            "SELECT COALESCE(m.onid, 0), COALESCE(m.ts_id, 0), s.sid, c.id FROM channels c
+            "SELECT COALESCE(m.onid, 0), COALESCE(m.ts_id, 0), s.sid, c.id, m.id FROM channels c
              JOIN services s ON s.id = c.service_id JOIN muxes m ON m.id = s.mux_id",
         )
         .fetch_all(&self.pool)

@@ -2,9 +2,10 @@
 //! preempting background jobs (EPG) and collecting EIT.
 
 use crate::db::Mux;
+use crate::epg::{EpgBatch, EpgSession};
 use crate::dvb::{self, AdapterInfo, SignalStatus, TuneParams};
 use crate::ts::packet::Aligner;
-use crate::ts::si::{EpgItem, SiCollector};
+use crate::ts::si::SiCollector;
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use serde::Serialize;
@@ -273,8 +274,10 @@ pub type PmtSender = mpsc::UnboundedSender<(i64, Vec<crate::ts::tables::Pmt>)>;
 pub struct TunerManager {
     slots: Mutex<Vec<Arc<Slot>>>,
     next_id: AtomicU64,
-    epg_tx: mpsc::UnboundedSender<(i64, Vec<EpgItem>)>,
+    epg_tx: mpsc::UnboundedSender<EpgBatch>,
     pub epg_enabled: AtomicBool,
+    /// Minimum EIT listening time before marking a mux refreshed.
+    pub epg_grab_seconds: AtomicU64,
     /// Kernel PID filtering (only the PIDs clients need are read from the tuner).
     pub pid_filter: Arc<AtomicBool>,
     pub linger: Mutex<Duration>,
@@ -294,12 +297,13 @@ fn unix_now() -> i64 {
 }
 
 impl TunerManager {
-    pub fn new(epg_tx: mpsc::UnboundedSender<(i64, Vec<EpgItem>)>) -> Arc<Self> {
+    pub fn new(epg_tx: mpsc::UnboundedSender<EpgBatch>) -> Arc<Self> {
         Arc::new(Self {
             slots: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             epg_tx,
             epg_enabled: AtomicBool::new(true),
+            epg_grab_seconds: AtomicU64::new(90),
             pid_filter: Arc::new(AtomicBool::new(true)),
             stats_seen: Arc::new(AtomicI64::new(0)),
             linger: Mutex::new(Duration::from_secs(8)),
@@ -706,6 +710,7 @@ impl TunerManager {
         let a = active.clone();
         let epg_tx = self.epg_tx.clone();
         let collect_eit = self.epg_enabled.load(Ordering::Relaxed);
+        let epg_dwell = Duration::from_secs(self.epg_grab_seconds.load(Ordering::Relaxed));
         let pid_filter = self.pid_filter.clone();
         let stats_seen = self.stats_seen.clone();
         let pmt_tx = self.pmt_tx.lock().unwrap().clone();
@@ -723,6 +728,7 @@ impl TunerManager {
                     epg_tx,
                     pmt_tx,
                     collect_eit,
+                    epg_dwell,
                     &pid_filter,
                     &stats_seen,
                 );
@@ -741,6 +747,23 @@ impl TunerManager {
             .expect("tuner thread");
         *slot.thread.lock().unwrap() = Some(handle);
         active
+    }
+
+    /// Release the precise EPG session immediately, without the viewing linger.
+    /// Holding the allocation lock makes the check atomic with new subscriptions.
+    pub fn release_if_unused(&self, active: &Arc<Active>) {
+        let slots = self.slots.lock().unwrap();
+        for slot in slots.iter() {
+            let mut current = slot.active.lock().unwrap();
+            if current.as_ref().is_some_and(|a| Arc::ptr_eq(a, active)) {
+                if active.subs.lock().unwrap().is_empty() {
+                    active.stop.store(true, Ordering::Relaxed);
+                    *current = None;
+                    tracing::info!("{}: released EPG tuner ({})", slot.info.id, active.params.describe());
+                }
+                break;
+            }
+        }
     }
 
     /// Periodically releases unused tuners.
@@ -799,9 +822,10 @@ fn reader_thread(
     info: &AdapterInfo,
     a: &Arc<Active>,
     state: &watch::Sender<TuneState>,
-    epg_tx: mpsc::UnboundedSender<(i64, Vec<EpgItem>)>,
+    epg_tx: mpsc::UnboundedSender<EpgBatch>,
     pmt_tx: Option<PmtSender>,
     collect_eit: bool,
+    epg_dwell: Duration,
     pid_filter: &AtomicBool,
     stats_seen: &AtomicI64,
 ) -> Result<()> {
@@ -814,6 +838,9 @@ fn reader_thread(
     let mut prev_sig = src.status();
     *a.signal.lock().unwrap() = prev_sig.clone();
     *a.tuned.lock().unwrap() = src.tuned_info();
+    let epg_started = Instant::now();
+    let epg_session = Arc::new(EpgSession::default());
+    let mut epg_checkpoint_sent = false;
     let _ = state.send(TuneState::Locked);
     let mut ts = TsCheck::new();
     // PID filtering state: (subscription version, PMT PIDs known, filter on/off)
@@ -909,8 +936,15 @@ fn reader_thread(
         if last_si.elapsed() >= Duration::from_secs(2) {
             last_si = Instant::now();
             let items = si.take_epg();
-            if !items.is_empty() {
-                let _ = epg_tx.send((a.mux_id, items));
+            let mature = epg_started.elapsed() >= epg_dwell;
+            if collect_eit && (!items.is_empty() || (mature && !epg_checkpoint_sent)) {
+                epg_checkpoint_sent |= mature;
+                let _ = epg_tx.send(EpgBatch {
+                    mux_id: a.mux_id,
+                    items,
+                    session: epg_session.clone(),
+                    mature,
+                });
             }
             if let Some(tx) = &pmt_tx {
                 let changed: Vec<_> = si
@@ -929,8 +963,14 @@ fn reader_thread(
         }
     }
     let items = si.take_epg();
-    if !items.is_empty() {
-        let _ = epg_tx.send((a.mux_id, items));
+    let mature = epg_started.elapsed() >= epg_dwell;
+    if collect_eit && (!items.is_empty() || (mature && !epg_checkpoint_sent)) {
+        let _ = epg_tx.send(EpgBatch {
+            mux_id: a.mux_id,
+            items,
+            session: epg_session,
+            mature,
+        });
     }
     tracing::debug!("{}: reader thread finished", info.id);
     Ok(())

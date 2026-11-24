@@ -11,6 +11,7 @@ pub struct EpgItem {
     pub onid: u16,
     pub ts_id: u16,
     pub service_id: u16,
+    pub table_id: u8,
     pub event: EitEvent,
 }
 
@@ -32,7 +33,7 @@ pub struct SiCollector {
     nit_sections: HashSet<u8>,
     nit_last: Option<u8>,
     pub collect_eit: bool,
-    eit_seen: HashSet<(u8, u16, u16, u8, u8)>,
+    eit_seen: HashMap<(u8, u16, u16, u16, u8), u32>,
     pub epg: Vec<EpgItem>,
     pub time: Option<i64>,
     /// Last CRC per (pid, table, ext, section) – PAT/PMT/SDT/NIT repeat many times a
@@ -157,24 +158,26 @@ impl SiCollector {
                     }
                 }
                 PID_EIT => {
+                    if !s.current || !s.syntax || s.raw.len() < 18 {
+                        continue;
+                    }
+                    // Remember only the most recent CRC of each section. Keeping every
+                    // version forever misses changes when the 5-bit DVB version wraps.
                     let key = (
                         s.table_id,
                         s.ext,
-                        if s.raw.len() > 10 {
-                            ((s.raw[8] as u16) << 8) | s.raw[9] as u16
-                        } else {
-                            0
-                        },
-                        s.version,
+                        u16::from_be_bytes([s.raw[8], s.raw[9]]),
+                        u16::from_be_bytes([s.raw[10], s.raw[11]]),
                         s.number,
                     );
-                    if self.eit_seen.contains(&key) {
-                        continue;
-                    }
+                    let n = s.raw.len();
+                    let crc = u32::from_be_bytes(s.raw[n - 4..].try_into().unwrap());
                     if self.eit_seen.len() > 100_000 {
                         self.eit_seen.clear();
                     }
-                    self.eit_seen.insert(key);
+                    if self.eit_seen.insert(key, crc) == Some(crc) {
+                        continue;
+                    }
                     if let Some(eit) = parse_eit(&s) {
                         for ev in eit.events {
                             if ev.start > 0 && !ev.title.is_empty() {
@@ -182,6 +185,7 @@ impl SiCollector {
                                     onid: eit.onid,
                                     ts_id: eit.ts_id,
                                     service_id: eit.service_id,
+                                    table_id: s.table_id,
                                     event: ev,
                                 });
                             }
@@ -269,6 +273,10 @@ mod tests {
         let epg = c.take_epg();
         // 2 services x (2 p/f + 4 schedule)
         assert_eq!(epg.len(), 12);
+        assert_eq!(
+            epg.iter().filter(|e| (0x50..=0x5F).contains(&e.table_id)).count(),
+            8
+        );
         assert!(epg
             .iter()
             .any(|e| e.event.title == "Polsat Śląsk - audycja 1"));

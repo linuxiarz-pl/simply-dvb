@@ -11,28 +11,57 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+/// Per-tune bookkeeping, shared by batches from the same reader. A different
+/// tuning session must never inherit a previous session's successful EIT data.
+#[derive(Default)]
+pub struct EpgSession {
+    schedule_saved: AtomicBool,
+    last_marked: AtomicI64,
+}
+
+pub struct EpgBatch {
+    pub mux_id: i64,
+    pub items: Vec<EpgItem>,
+    pub session: Arc<EpgSession>,
+    /// The reader has stayed tuned for at least the configured collection time.
+    pub mature: bool,
+}
+
+impl EpgSession {
+    fn should_mark(&self, mature: bool, new_schedule: bool, at: i64) -> bool {
+        let last = self.last_marked.load(Ordering::Relaxed);
+        mature && self.schedule_saved.load(Ordering::Relaxed)
+            && (last == 0 || (new_schedule && at - last >= 60))
+    }
+}
+
 /// Stores EIT events in the database (service -> channel mapping).
-pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<(i64, Vec<EpgItem>)>) {
-    let mut map: HashMap<(i64, i64, i64), Vec<i64>> = HashMap::new();
+/// Only successful writes of actual-mux schedule data can mark EPG refreshed.
+pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<EpgBatch>) {
+    let mut map: HashMap<(i64, i64, i64), Vec<(i64, i64)>> = HashMap::new();
     let mut loaded = Instant::now() - Duration::from_secs(3600);
-    while let Some((_mux, items)) = rx.recv().await {
-        if loaded.elapsed() > Duration::from_secs(30) {
+    while let Some(batch) = rx.recv().await {
+        if !batch.items.is_empty() && loaded.elapsed() > Duration::from_secs(30) {
             if let Ok(rows) = state.db.service_channel_map().await {
                 map.clear();
-                for (onid, tsid, sid, ch) in rows {
-                    map.entry((onid, tsid, sid)).or_default().push(ch);
+                for (onid, tsid, sid, ch, mux) in rows {
+                    map.entry((onid, tsid, sid)).or_default().push((ch, mux));
                 }
                 loaded = Instant::now();
             }
         }
         let mut out = Vec::new();
-        for it in items {
+        let mut schedule = false;
+        let at = now();
+        for it in batch.items {
             let key = (it.onid as i64, it.ts_id as i64, it.service_id as i64);
             let Some(chs) = map.get(&key).or_else(|| {
-                // some broadcasters send a different ONID in the EIT – match on TSID+SID
+                // Some broadcasters send a different ONID in the EIT.
                 map.iter()
                     .find(|((_, t, s), _)| *t == key.1 && *s == key.2)
                     .map(|(_, v)| v)
@@ -40,10 +69,14 @@ pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<(i64, Vec
                 continue;
             };
             let e = &it.event;
-            if e.duration <= 0 || e.start + e.duration < now() - 3600 {
+            if e.duration <= 0 || e.start + e.duration < at - 3600 {
                 continue;
             }
-            for &ch in chs {
+            for &(ch, mux) in chs {
+                // EIT p/f and EIT-other remain useful, but do not prove that the
+                // tuned multiplex's own schedule has been collected.
+                schedule |= mux == batch.mux_id && (0x50..=0x5F).contains(&it.table_id)
+                    && e.start + e.duration > at;
                 out.push(NewEpg {
                     channel_id: ch,
                     start: e.start,
@@ -56,88 +89,157 @@ pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<(i64, Vec
                 });
             }
         }
-        if out.is_empty() {
-            continue;
+        if !out.is_empty() {
+            let began = Instant::now();
+            let res = state.db.upsert_epg(&out, "ota").await;
+            let ms = began.elapsed().as_millis();
+            if ms > 300 {
+                tracing::warn!("storing {} EPG events took {ms} ms", out.len());
+            } else {
+                tracing::debug!("stored {} EPG events ({ms} ms)", out.len());
+            }
+            match res {
+                Ok(n) => {
+                    state.epg_status.lock().unwrap().ota_events_written += n as u64;
+                    // XMLTV priority can legitimately make n == 0.
+                    if schedule {
+                        batch.session.schedule_saved.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("storing EPG: {e:#}");
+                    continue;
+                }
+            }
         }
-        let began = Instant::now();
-        let res = state.db.upsert_epg(&out, "ota").await;
-        let ms = began.elapsed().as_millis();
-        if ms > 300 {
-            tracing::warn!("storing {} EPG events took {ms} ms", out.len());
-        } else {
-            tracing::debug!("stored {} EPG events ({ms} ms)", out.len());
-        }
-        match res {
-            Ok(n) => state.epg_status.lock().unwrap().ota_events_written += n as u64,
-            Err(e) => tracing::warn!("storing EPG: {e:#}"),
+        if batch.session.should_mark(batch.mature, schedule, now()) {
+            match state.db.set_mux_epg_time(batch.mux_id).await {
+                Ok(()) => {
+                    let at = now();
+                    batch.session.last_marked.store(at, Ordering::Relaxed);
+                    state.epg_status.lock().unwrap().last_grab = Some(at);
+                    tracing::debug!("EPG: schedule refreshed for mux #{}", batch.mux_id);
+                }
+                Err(e) => tracing::warn!("marking EPG refreshed: {e:#}"),
+            }
         }
     }
 }
 
-/// Periodic EPG grabbing: tunes successive muxes while tuners are free.
+const EPG_POLL: Duration = Duration::from_secs(60);
+const EPG_RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// Walk the due muxes in one pass, oldest first. The allocator already knows how
+/// to reuse a lingering idle tuner and how to yield to viewing/recording.
+/// Failed or empty grabs get a per-mux retry delay, not a new full EPG interval.
 pub async fn grabber_task(state: State) {
     let mut last_cleanup = Instant::now();
+    let mut retry_after: HashMap<i64, Instant> = HashMap::new();
+    // Immediately check for stale/missing EPG at server startup.
+    let mut wait = Duration::ZERO;
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-            _ = state.epg_wakeup.notified() => {}
+        let manual = tokio::select! {
+            _ = tokio::time::sleep(wait) => false,
+            _ = state.epg_wakeup.notified() => true,
+        };
+        wait = EPG_POLL;
+        if state.shutting_down.load(Ordering::Relaxed) {
+            return;
         }
+        if manual {
+            retry_after.clear();
+        }
+        retry_after.retain(|_, until| *until > Instant::now());
         let s = state.settings();
         if last_cleanup.elapsed() > Duration::from_secs(3600) {
-            let _ = state
-                .db
-                .epg_cleanup(s.epg_keep_past_hours as i64 * 3600)
-                .await;
+            let _ = state.db.epg_cleanup(s.epg_keep_past_hours as i64 * 3600).await;
             last_cleanup = Instant::now();
         }
         if !s.epg_ota_enabled || s.epg_grab_interval_hours == 0 {
             continue;
         }
-        let Ok(muxes) = state.db.muxes().await else {
+        let Ok(muxes) = state.db.epg_muxes().await else {
             continue;
         };
-        let interval = s.epg_grab_interval_hours as i64 * 3600;
-        for mux in muxes.into_iter().filter(|m| m.enabled) {
-            if state
-                .shutting_down
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
+        for mux in muxes {
+            if state.shutting_down.load(Ordering::Relaxed) {
                 return;
             }
-            if mux.last_epg.is_some_and(|t| now() - t < interval) {
-                continue;
-            }
-            if state.tuners.is_tuned(mux.id) {
-                // already tuned – EIT is collected in the background
-                let _ = state.db.set_mux_epg_time(mux.id).await;
-                continue;
-            }
-            if !state.tuners.has_free_adapter() || state.scan.progress.lock().unwrap().running {
+            let s = state.settings();
+            if !s.epg_ota_enabled || s.epg_grab_interval_hours == 0
+                || state.scan.progress.lock().unwrap().running
+            {
                 break;
             }
-            state.epg_status.lock().unwrap().grabbing_mux = Some(mux.id);
-            match state
-                .tuners
-                .subscribe_pids(&mux, Priority::Background, Some(vec![]))
-                .await
+            let interval = s.epg_grab_interval_hours as i64 * 3600;
+            // Re-read freshness: a mux may have been refreshed by a viewer while
+            // earlier muxes were being collected in this pass.
+            let Ok(Some(current)) = state.db.mux(mux.id).await else {
+                continue;
+            };
+            if !current.enabled || current.last_epg.is_some_and(|t| now() - t < interval)
+                || retry_after.get(&mux.id).is_some_and(|t| *t > Instant::now())
+                || state.tuners.is_tuned(mux.id)
             {
-                Ok(mut sub) => {
-                    tracing::info!("EPG: grabbing from {}", mux.params().describe());
-                    let until = Instant::now() + Duration::from_secs(s.epg_grab_seconds as u64);
-                    while Instant::now() < until {
-                        if let Ok(None) =
-                            tokio::time::timeout(Duration::from_secs(2), sub.recv()).await
-                        {
-                            break;
-                        }
-                    }
-                    let _ = state.db.set_mux_epg_time(mux.id).await;
-                }
-                Err(e) => tracing::info!("EPG: skipped {}: {e:#}", mux.params().describe()),
+                // A tuned mux is handled by the passive EIT reader, not by a false
+                // timestamp update or another tuner reservation.
+                continue;
             }
-            let mut st = state.epg_status.lock().unwrap();
-            st.grabbing_mux = None;
-            st.last_grab = Some(now());
+            state.epg_status.lock().unwrap().grabbing_mux = Some(mux.id);
+            match state.tuners.subscribe_pids(&current, Priority::Background, Some(vec![])).await {
+                Ok(mut sub) => {
+                    tracing::info!("EPG: grabbing from {}", current.params().describe());
+                    let dwell = Duration::from_secs(s.epg_grab_seconds as u64);
+                    let deadline = tokio::time::Instant::now() + dwell;
+                    let mut check = tokio::time::interval(Duration::from_secs(1));
+                    let completed = loop {
+                        tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep_until(deadline) => {
+                                break !sub.active.is_stopped();
+                            }
+                            _ = check.tick() => {
+                                let settings = state.settings();
+                                if sub.active.is_stopped()
+                                    || state.shutting_down.load(Ordering::Relaxed)
+                                    || !settings.epg_ota_enabled
+                                    || settings.epg_grab_interval_hours == 0
+                                {
+                                    break false;
+                                }
+                            }
+                            chunk = sub.recv() => {
+                                // Drain TS so the broadcast ring does not retain it.
+                                // The independent reader thread parses and saves EIT.
+                                if chunk.is_none() {
+                                    break false;
+                                }
+                            }
+                        }
+                    };
+                    let active = sub.active.clone();
+                    drop(sub);
+                    state.tuners.release_if_unused(&active);
+                    // The writer records actual EPG success after the reader flushes
+                    // its final batch. An interrupted/empty grab remains due.
+                    let delay = if completed { EPG_RETRY } else { EPG_POLL };
+                    retry_after.insert(mux.id, Instant::now() + delay);
+                    tracing::debug!("EPG: finished mux #{} (window completed: {})", mux.id, completed);
+                }
+                Err(e) => {
+                    let unavailable = e.to_string().starts_with("no free tuner")
+                        || e.to_string().starts_with("no DVB adapters");
+                    let delay = if unavailable { EPG_POLL } else { EPG_RETRY };
+                    retry_after.insert(mux.id, Instant::now() + delay);
+                    if unavailable {
+                        tracing::debug!("EPG: deferred {}: {e:#}", current.params().describe());
+                    } else {
+                        tracing::info!("EPG: skipped {}: {e:#}", current.params().describe());
+                    }
+                    // A different delivery system may still have a free adapter.
+                }
+            }
+            state.epg_status.lock().unwrap().grabbing_mux = None;
         }
     }
 }
@@ -607,5 +709,24 @@ mod tests {
         assert_eq!(norm_name("TVP 1 HD"), norm_name("tvp1"));
         assert_eq!(norm_name("Polsat Śląsk"), "polsatslask");
         assert_eq!(xml_escape("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&apos;");
+    }
+}
+
+#[cfg(test)]
+mod grabber_tests {
+    use super::*;
+
+    #[test]
+    fn freshness_requires_schedule_and_full_listening_window() {
+        let session = EpgSession::default();
+        assert!(!session.should_mark(true, false, 1000));
+        session.schedule_saved.store(true, Ordering::Relaxed);
+        assert!(!session.should_mark(false, true, 1000));
+        assert!(session.should_mark(true, false, 1000));
+        session.last_marked.store(1000, Ordering::Relaxed);
+        assert!(!session.should_mark(true, true, 1010));
+        assert!(!session.should_mark(true, false, 1060));
+        assert!(session.should_mark(true, true, 1060));
+        assert!(!EpgSession::default().should_mark(true, false, 1060));
     }
 }

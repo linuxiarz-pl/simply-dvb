@@ -935,3 +935,51 @@ async fn htsp_protocol() {
     .await;
     assert!(r.get("error").is_none());
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn epg_round_reuses_one_tuner_without_linger() {
+    let env = setup().await;
+    let c = env.cookie.clone();
+    json_of(
+        &env.lan, Method::POST, "/api/scan", &c,
+        Some(json!({"preset": "custom", "frequencies_mhz": [538, 610], "follow_nit": false})),
+    ).await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let scan = json_of(&env.lan, Method::GET, "/api/scan", &c, None).await;
+            if !scan["running"].as_bool().unwrap() {
+                assert_eq!(scan["muxes_found"], 2);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await.expect("scan did not finish");
+    let mut settings = env.state.settings();
+    settings.epg_grab_seconds = 10;
+    settings.epg_grab_interval_hours = 3;
+    settings.tuner_linger_seconds = 120;
+    env.state.save_settings(settings).await.unwrap();
+    assert_eq!(env.state.db.epg_muxes().await.unwrap().len(), 2);
+    let job = tokio::spawn(epg::grabber_task(env.state.clone()));
+    // Two 10 s collection windows must finish well before the old 60 s pause,
+    // even with a 120 s viewing linger. The timestamps come from the EIT writer.
+    tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let muxes = env.state.db.epg_muxes().await.unwrap();
+            if muxes.iter().all(|m| m.last_epg.is_some())
+                && env.state.tuners.summary().1 == 1
+                && env.state.epg_status.lock().unwrap().grabbing_mux.is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await.expect("EPG pass did not finish or release tuner");
+    // Fresh muxes must remain idle when the worker is woken again.
+    env.state.epg_wakeup.notify_one();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(env.state.tuners.summary().1, 1);
+    job.abort();
+    env.state.tuners.shutdown();
+}

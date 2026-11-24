@@ -261,7 +261,7 @@ The interface, server messages and logs are in English; translations are JSON fi
 
 ## EPG over the air and from the internet
 
-* **Over the air (EIT)** – collected while watching and periodically from every mux (*Settings → EPG*).
+* **Over the air (EIT)** – collected while watching and in successive passes over muxes with enabled channels (*Settings → EPG*). Defaults: every 3 hours, 90 seconds per mux. The background tuner is released immediately if no other client uses it; viewing and recording take priority. Failed or empty grabs are retried after about 15 minutes (unavailable or preempted tuners: about a minute). The refresh timestamp requires a full listening window and a successful write of actual-mux EIT schedule data; this does not guarantee that every EIT section was received. An interval of 0 disables background collection but keeps passive EIT collection. Existing settings are preserved.
 * **From an XMLTV URL** – e.g. `https://epg.ovh/pl.xml` (or any other provider; `.xml` and `.xml.gz` supported).
   Channels are matched by name; when names differ, pick the id in the channel's *EPG ID* field
   (suggestions come from the imported sources). XMLTV data takes precedence over EIT.

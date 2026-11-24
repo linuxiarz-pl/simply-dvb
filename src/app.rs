@@ -6,7 +6,7 @@ use crate::dvb::{self, AdapterInfo, DeliverySystem};
 use crate::hls::HlsManager;
 use crate::scanjob::ScanState;
 use crate::settings::Settings;
-use crate::ts::si::EpgItem;
+use crate::epg::EpgBatch;
 use crate::tuner::TunerManager;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -79,7 +79,7 @@ impl AppState {
     pub async fn new(
         db: Db,
         opts: Options,
-    ) -> Result<(State, mpsc::UnboundedReceiver<(i64, Vec<EpgItem>)>)> {
+    ) -> Result<(State, mpsc::UnboundedReceiver<EpgBatch>)> {
         let mut settings: Settings = match db.get_setting("config").await? {
             Some(s) => serde_json::from_str(&s).unwrap_or_default(),
             None => Settings::default(),
@@ -117,6 +117,9 @@ impl AppState {
         tuners
             .epg_enabled
             .store(settings.epg_ota_enabled, Ordering::Relaxed);
+        tuners
+            .epg_grab_seconds
+            .store(settings.epg_grab_seconds as u64, Ordering::Relaxed);
         *tuners.linger.lock().unwrap() = Duration::from_secs(settings.tuner_linger_seconds as u64);
         tuners
             .pid_filter
@@ -222,6 +225,9 @@ impl AppState {
         self.tuners
             .epg_enabled
             .store(s.epg_ota_enabled, Ordering::Relaxed);
+        self.tuners
+            .epg_grab_seconds
+            .store(s.epg_grab_seconds as u64, Ordering::Relaxed);
         *self.tuners.linger.lock().unwrap() = Duration::from_secs(s.tuner_linger_seconds as u64);
         self.tuners
             .pid_filter
