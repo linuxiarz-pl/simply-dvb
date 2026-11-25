@@ -457,7 +457,7 @@
       add('net', 'Application traffic', [{ name: 'MPEG-TS', values: pick(S, 'out_ts_bps') }, { name: 'HLS', values: pick(S, 'out_hls_bps') }, { name: 'HTSP', values: pick(S, 'out_htsp_bps') }, { name: 'from tuners', values: pick(S, 'tuner_in_bps') }], { unit: 'Bps', min: 0, floor: 1000, noArea: true });
       add('clients', 'Clients & sessions', [{ name: 'clients', values: pick(S, 'clients') }, { name: 'HLS sessions', values: pick(S, 'hls_sessions') }, { name: 'active tuners', values: pick(S, 'tuners_active') }], { min: 0, floor: 2, noArea: true });
       add('temp', 'Temperature', [{ name: 'max', values: pick(S, 'temp') }], { unit: '°C', auto: true });
-      add('load', 'Load average (1 min)', [{ name: 'load', values: pick(S, 'load1') }], { min: 0, floor: 1 });
+      add('load', 'Load average', [{ name: '1 min', values: pick(S, 'load1') }, { name: '5 min', values: pick(S, 'load5') }, { name: '15 min', values: pick(S, 'load15') }], { min: 0, floor: 1, noArea: true });
       $('#ov-charts').innerHTML = html || '<div class="panel"><div class="empty">' + esc(T('Collecting data…')) + '</div></div>';
       bindChartHover($('#ov-charts'), data);
       renderTuners();
@@ -1185,7 +1185,7 @@
   function pageRecordings(view) {
     view.innerHTML = head('Video recorder', 'Recordings', 'Schedule from the EPG or manually. Play finished recordings in the browser or download them as .ts.',
       isAdmin() ? '<button class="btn primary" id="rec-new">+ New recording</button>' : '') +
-      '<div class="panel"><div class="tabs" id="rec-tabs"><button data-t="upcoming" class="active">Scheduled & running</button><button data-t="schedule">Timeline</button><button data-t="done">Finished</button><button data-t="failed">Failed / cancelled</button><button data-t="rules">Rules (series)</button></div><div class="table-wrap" id="rec-table"></div></div>';
+      '<nav class="tabs set-tabs" id="rec-tabs" aria-label="' + esc(T('Recordings')) + '"><button data-t="upcoming" class="active">Scheduled & running</button><button data-t="schedule">Timeline</button><button data-t="done">Finished</button><button data-t="failed">Failed / cancelled</button><button data-t="rules">Rules (series)</button></nav><div class="panel"><div class="table-wrap" id="rec-table"></div></div>';
     var tab = 'upcoming', recs = [];
     /** Timeline of upcoming recordings, one row per day, with tuner-conflict warnings. */
     function renderSchedule() {
@@ -1698,18 +1698,23 @@
   function pageLogs(view) {
     view.innerHTML = head('Diagnostics', 'Logs', 'What the server is doing: tuners, streams, access, EPG and recordings. The last 4000 entries are kept in memory.',
       '<a class="btn" href="/api/logs/download" download>' + ico('download') + 'Download</a><button class="btn" id="log-clear">Clear view</button>') +
-      '<div class="panel"><div class="tabs" id="log-cats"></div>' +
+      '<nav class="tabs set-tabs" id="log-cats" aria-label="' + esc(T('Logs')) + '"></nav><div class="panel">' +
       '<div class="filters" style="border:0;padding:8px 0 4px"><select id="log-level"><option value="">' + esc(T('All levels')) + '</option><option value="info">info+</option><option value="warn">' + esc(T('warnings and errors')) + '</option><option value="error">' + esc(T('errors only')) + '</option></select>' +
       '<input id="log-q" placeholder="' + esc(T('Search…')) + '"><label class="check"><input type="checkbox" id="log-follow" checked> ' + esc(T('Follow')) + '</label><span class="spacer"></span><span class="muted small mono" id="log-count"></span></div>' +
       '<div class="log log-view" id="log-view"></div></div>';
     var cat = sessionStorage.getItem('sdvb-logcat') || '', level = '', q = '', since = 0, entries = [], cats = [];
     function renderCats() {
-      $('#log-cats').innerHTML = '<button data-c=""' + (cat === '' ? ' class="active"' : '') + '>' + esc(T('All')) + '</button>' + cats.map(function (c) {
+      var nav = $('#log-cats'), scroll = nav.scrollLeft;
+      var focused = nav.contains(document.activeElement) ? document.activeElement.getAttribute('data-c') : null;
+      nav.innerHTML = '<button data-c=""' + (cat === '' ? ' class="active"' : '') + '>' + esc(T('All')) + '</button>' + cats.map(function (c) {
         return '<button data-c="' + c.id + '"' + (c.id === cat ? ' class="active"' : '') + ' title="' + esc(T(c.description)) + '">' + esc(T(CAT_NAMES[c.id] || c.id)) + ' <span class="muted">' + c.count + '</span>' + (c.problems ? ' <span class="pill err">' + c.problems + '</span>' : '') + '</button>';
       }).join('');
       $$('#log-cats button').forEach(function (b) {
         b.addEventListener('click', function () { cat = b.getAttribute('data-c'); sessionStorage.setItem('sdvb-logcat', cat); restart(); });
+        if (b.getAttribute('data-c') === focused) b.focus({preventScroll: true});
       });
+      // Preserve the horizontal position while polling updates category counters.
+      nav.scrollLeft = scroll;
     }
     var CAT_NAMES = { app: 'Application', tuner: 'Tuners & devices', stream: 'Streaming', access: 'Access', epg: 'EPG', recorder: 'Recording', system: 'System' };
     function line(e) {
@@ -1758,8 +1763,8 @@
     var accentNames = { orange: 'Orange', green: 'Green', blue: 'Blue', violet: 'Violet', red: 'Red', teal: 'Teal', amber: 'Amber' };
     var profile = 'auto';
     try { profile = localStorage.getItem('sdvb-profile') || 'auto'; } catch (e) {}
-    box.innerHTML = '<header><h2>Appearance</h2><button class="btn small" id="prefs-reset">Reset to defaults</button></header>' +
-      '<p class="hint" style="margin-top:-4px">Interface preferences are saved in your user profile and follow you to every device.</p>' +
+    box.innerHTML = '<div class="panel"><header><h2>Appearance</h2><button class="btn small" id="prefs-reset">Reset to defaults</button></header>' +
+      '<p class="hint">Interface preferences are saved in your user profile and follow you to every device.</p>' +
       row('Language', langSelect('pref-lang', false)) +
       row('Theme', seg('theme', [['dark', 'Dark'], ['midnight', 'Midnight (OLED)'], ['light', 'Light'], ['system', 'System default']])) +
       row('Accent colour', '<div class="swatches">' + P.accents.map(function (a) {
@@ -1768,16 +1773,18 @@
       row('Density', seg('density', [['comfortable', 'Comfortable'], ['compact', 'Compact']])) +
       row('Interface scale', seg('scale', [[90, '90%'], [100, '100%'], [110, '110%'], [125, '125%']])) +
       row('Sidebar', seg('sidebar', [['hover', 'Expand on hover'], ['pinned', 'Always expanded']])) +
+      row('Animations', sw(P.get('motion'), 'data-bool="motion"')) + '</div>' +
+      '<div class="panel"><header><h2>Navigation & display</h2></header>' +
       row('Start page', seg('start', [['overview', 'Overview'], ['tv', 'TV'], ['epg', 'TV guide'], ['channels', 'Channels']])) +
+      row('Show clock in the top bar', sw(P.get('clock'), 'data-bool="clock"')) +
+      row('EPG grid zoom', seg('epgZoom', [[3, 'Narrow'], [4, 'Normal'], [6, 'Wide']])) + '</div>' +
+      '<div class="panel"><header><h2>Playback & channel list</h2></header>' +
       row('Default player profile', '<div class="seg" id="pref-profile">' + [['auto', 'Automatic'], ['pass', 'Original'], ['aac', 'AAC audio'], ['h264', 'H.264 720p'], ['h264_480', 'H.264 480p']].map(function (o) {
         return '<button data-p="' + o[0] + '"' + (profile === o[0] ? ' class="on"' : '') + '>' + esc(o[1]) + '</button>';
       }).join('') + '</div>') +
-      row('EPG grid zoom', seg('epgZoom', [[3, 'Narrow'], [4, 'Normal'], [6, 'Wide']])) +
       row('Start playback when opening the TV page', sw(P.get('autoplay'), 'data-bool="autoplay"')) +
       row('Logos in the channel list', sw(P.get('logos'), 'data-bool="logos"')) +
-      row('Programme progress in the channel list', sw(P.get('progress'), 'data-bool="progress"')) +
-      row('Show clock in the top bar', sw(P.get('clock'), 'data-bool="clock"')) +
-      row('Animations', sw(P.get('motion'), 'data-bool="motion"'));
+      row('Programme progress in the channel list', sw(P.get('progress'), 'data-bool="progress"')) + '</div>';
     $$('[data-pref]', box).forEach(function (g) {
       $$('button', g).forEach(function (b) {
         b.addEventListener('click', function () {
@@ -2081,22 +2088,46 @@
   }
 
   function pageSettings(view, args) {
-    var SECTIONS = [['appearance', 'Appearance'], ['general', 'General'], ['streaming', 'Streaming'], ['epg', 'EPG & icons'], ['recording', 'Recording'], ['tuners', 'Scanning'], ['panel', 'Panel access']].concat(isAdmin() ? [['maintenance', 'Backup & monitoring']] : []);
+    var GROUPS = [
+      ['Personal preferences', [['appearance', 'Appearance'], ['panel', 'Panel access']]],
+      ['Server configuration', [['general', 'General'], ['streaming', 'Streaming'], ['tuners', 'Scanning'], ['epg', 'EPG & icons'], ['recording', 'Recording']].concat(isAdmin() ? [['maintenance', 'Backup & monitoring']] : [])]
+    ];
+    var SECTIONS = GROUPS.reduce(function (all, group) { return all.concat(group[1]); }, []);
     var sec = SECTIONS.some(function (x) { return x[0] === args[0]; }) ? args[0] : 'appearance';
-    view.innerHTML = head('Configuration', 'Settings', 'Changes apply immediately (to new stream sessions).', isAdmin() ? '<button class="btn primary" id="set-save">Save settings</button>' : '') +
-      '<div class="tabs set-tabs" id="set-tabs">' + SECTIONS.map(function (x) { return '<button data-sec="' + x[0] + '"' + (x[0] === sec ? ' class="active"' : '') + '>' + esc(T(x[1])) + '</button>'; }).join('') + '</div>' +
-      '<div class="panel" id="prefs" data-sec="appearance"></div>' +
-      '<div class="panel" data-sec="panel"><header><h2>Panel users</h2>' + (isAdmin() ? '<button class="btn small" id="usr-add">+ New user</button>' : '') + '</header><div id="users"></div>' +
+    var cur = null, saving = false;
+    view.innerHTML = head('Configuration', 'Settings', '', isAdmin() ? '<button class="btn primary hidden" id="set-save" disabled>Save settings</button>' : '') +
+      '<nav class="tabs set-tabs settings-tabs" id="set-tabs" aria-label="' + esc(T('Settings')) + '">' + GROUPS.map(function (group) {
+        return '<div class="settings-tab-group" role="group" aria-label="' + esc(T(group[0])) + '">' + group[1].map(function (x) {
+          return '<button type="button" data-sec="' + x[0] + '">' + esc(T(x[1])) + '</button>';
+        }).join('') + '</div>';
+      }).join('') + '</nav><div class="settings-content">' +
+      '<div class="settings-section-head"><h2 id="set-title"></h2><p class="hint" id="set-description"></p></div>' +
+      '<div id="prefs" data-sec="appearance"></div>' +
+      '<div class="panel" data-sec="panel"><header><h2>Panel users</h2>' + (isAdmin() ? '<button class="btn small" id="usr-add">+ New user</button>' : '') + '</header><div class="table-wrap" id="users"></div>' +
       '<div class="row" style="margin-top:10px"><button class="btn small" id="pw-change">Change my password</button></div>' +
       '<p class="hint">' + esc(T('Accounts for this panel (administrators and viewers). TVs and apps use access tokens instead – see Access & sharing.')) + '</p></div>' +
-      '<div class="panel" id="account" data-sec="panel"></div><div id="set-body"></div>';
+      '<div class="panel" id="account" data-sec="panel"></div><div id="set-body"></div></div>';
     function showSection() {
-      $$('[data-sec]', view).forEach(function (el) {
-        if (el.parentNode && el.parentNode.id === 'set-tabs') el.classList.toggle('active', el.getAttribute('data-sec') === sec);
-        else el.classList.toggle('hidden', el.getAttribute('data-sec') !== sec);
+      $$('#set-tabs button', view).forEach(function (b) {
+        var active = b.getAttribute('data-sec') === sec;
+        b.classList.toggle('active', active);
+        if (active) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
       });
-      var sv = $('#set-save');
-      if (sv) sv.classList.toggle('hidden', sec === 'appearance' || sec === 'maintenance' || sec === 'panel');
+      // Keep the selected tab in view without scrolling the whole page.
+      var tabs = $('#set-tabs', view), activeTab = $('button.active', tabs);
+      if (activeTab) {
+        var tabRect = activeTab.getBoundingClientRect(), navRect = tabs.getBoundingClientRect();
+        if (tabRect.left < navRect.left) tabs.scrollLeft += tabRect.left - navRect.left;
+        else if (tabRect.right > navRect.right) tabs.scrollLeft += tabRect.right - navRect.right;
+      }
+      $$('.settings-content [data-sec]', view).forEach(function (el) {
+        el.classList.toggle('hidden', el.getAttribute('data-sec') !== sec);
+      });
+      var editable = sec !== 'appearance' && sec !== 'maintenance' && sec !== 'panel';
+      $('#set-title', view).textContent = T(SECTIONS.filter(function (x) { return x[0] === sec; })[0][1]);
+      $('#set-description', view).textContent = T(sec === 'appearance' ? 'Personal settings are applied automatically.' : sec === 'panel' ? 'Manage panel accounts and signed-in devices.' : sec === 'maintenance' ? 'Export, restore and monitor your server.' : isAdmin() ? 'Save changes to apply server settings (to new stream sessions).' : 'Server settings are read-only for viewers.');
+      var sv = $('#set-save', view);
+      if (sv) { sv.classList.toggle('hidden', !editable); sv.disabled = !cur || saving; }
     }
     $$('#set-tabs button', view).forEach(function (b) {
       b.addEventListener('click', function () {
@@ -2108,44 +2139,49 @@
     renderPrefs();
     renderPanelAccess();
     showSection();
-    var cur = null;
     function field(name, label, type, hint, extra) {
       var v = cur[name];
       var input = type === 'bool' ? '<label class="check"><input type="checkbox" name="' + name + '"' + (v ? ' checked' : '') + '> ' + esc(label) + '</label>'
         : type === 'select' ? '<label>' + esc(label) + '<select name="' + name + '">' + extra.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === v ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select></label>'
         : '<label' + (type === 'wide' ? ' class="full"' : '') + '>' + esc(label) + '<input name="' + name + '" type="' + (type === 'number' ? 'number' : 'text') + '" value="' + esc(v) + '"></label>';
-      return type === 'bool' ? '<div>' + input + (hint ? '<div class="hint">' + esc(hint) + '</div>' : '') + '</div>' : input.replace(/<\/label>$/, (hint ? '<span class="hint">' + esc(hint) + '</span>' : '') + '</label>');
+      return type === 'bool' ? '<div class="settings-toggle full">' + input + (hint ? '<div class="hint">' + esc(hint) + '</div>' : '') + '</div>' : input.replace(/<\/label>$/, (hint ? '<span class="hint">' + esc(hint) + '</span>' : '') + '</label>');
     }
     function render() {
       $('#set-body').innerHTML =
         '<div class="panel" data-sec="general"><header><h2>General</h2></header><div class="form-grid">' +
         field('server_name', 'Server name') + field('public_url', 'Public URL (for links)', 'text', 'e.g. https://tv.example.com – empty = from the Host header') +
         field('session_hours', 'Panel session lifetime (h)', 'number') + '</div></div>' +
-        '<div class="panel" data-sec="streaming"><header><h2>Streaming (HLS / TS)</h2></header><div class="form-grid">' +
+        '<div class="panel" data-sec="streaming"><header><h2>HLS</h2></header><div class="form-grid">' +
         field('hls_low_latency', 'Low latency (1-second segments)', 'bool', 'Players start sooner and stay about 2–3 s behind the broadcast. The segment length below is then ignored.') +
         field('hls_segment_seconds', 'HLS segment length (s)', 'number', 'Cut on keyframes – actual length depends on the broadcaster’s GOP') +
-        field('hls_window', 'Segments in playlist', 'number') + field('hls_idle_seconds', 'Close idle HLS session after (s)', 'number') +
+        field('hls_window', 'Segments in playlist', 'number') + field('hls_idle_seconds', 'Close idle HLS session after (s)', 'number') + '</div></div>' +
+        '<div class="panel" data-sec="streaming"><header><h2>Tuners & playlists</h2></header><div class="form-grid">' +
         field('tuner_linger_seconds', 'Keep tuner after last client (s)', 'number', 'Faster zapping between channels of the same mux') +
         field('tuner_pid_filter', 'Read only the PIDs clients need (less CPU)', 'bool', 'The kernel passes only the selected programmes and the EPG/SI tables instead of the whole multiplex. Turn off if a tuner driver misbehaves.') +
         field('m3u_format', 'Default M3U format', 'select', 'TS – lightest for TVs, HLS – for apps that require HLS', [['ts', 'MPEG-TS (continuous stream)'], ['hls', 'HLS (m3u8)']]) + '</div></div>' +
         '<div class="panel" data-sec="streaming"><header><h2>Transcoding (ffmpeg)</h2></header><div class="form-grid">' + field('ffmpeg_path', 'ffmpeg path') +
         field('ffmpeg_h264_args', 'H.264 profile arguments', 'wide', 'Used by the “h264” profile (e.g. HEVC in browsers without a hardware decoder). Hardware acceleration can be added: -c:v h264_vaapi etc.') + '</div></div>' +
-        '<div class="panel" data-sec="epg"><header><h2>EPG</h2>' + (isAdmin() ? '<div class="actions"><button class="btn small" id="xmltv-now">Import XMLTV now</button></div>' : '') + '</header><div class="form-grid">' +
+        '<div class="panel" data-sec="epg"><header><h2>Broadcast EPG (EIT)</h2></header><div class="form-grid">' +
         field('epg_ota_enabled', 'Collect EPG from the broadcast (EIT)', 'bool', 'While watching and periodically from every mux') +
         field('epg_grab_interval_hours', 'Grab all muxes every (h)', 'number', '0 = only while watching') + field('epg_grab_seconds', 'Grab time per mux (s)', 'number') +
-        field('epg_keep_past_hours', 'Keep past programmes (h)', 'number') + field('xmltv_interval_hours', 'Import XMLTV every (h)', 'number') +
+        '</div></div>' +
+        '<div class="panel" data-sec="epg"><header><h2>XMLTV</h2>' + (isAdmin() ? '<div class="actions"><button class="btn small" id="xmltv-now">Import XMLTV now</button></div>' : '') + '</header><div class="form-grid">' +
+        field('xmltv_interval_hours', 'Import XMLTV every (h)', 'number') +
         '<label class="full">XMLTV sources (one URL per line, .xml or .xml.gz)<textarea name="xmltv_sources" placeholder="https://epg.ovh/pl.xml">' + esc(cur.xmltv_sources.map(function (s) { return (s.enabled ? '' : '# ') + s.url; }).join('\n')) + '</textarea>' +
         '<span class="hint">Channels are matched by the channel’s “EPG ID” or by name. A line starting with # is disabled. XMLTV data takes precedence over EIT.</span></label>' +
         '<div class="full small muted" id="xmltv-status"></div></div></div>' +
+        '<div class="panel" data-sec="epg"><header><h2>EPG retention</h2></header><div class="form-grid">' + field('epg_keep_past_hours', 'Keep past programmes (h)', 'number') + '</div></div>' +
         '<div class="panel" data-sec="epg"><header><h2>Channel icons</h2></header><div class="form-grid"><label class="full">Icon URL templates<textarea name="icon_sources">' + esc(cur.icon_sources.join('\n')) + '</textarea>' +
         '<span class="hint">{slug} is replaced with the channel name, e.g. “tvp-1”, “polsat-news”. First hit wins; icons are stored locally.</span></label></div></div>' +
         '<div class="panel" data-sec="recording"><header><h2>Recording</h2></header><div class="form-grid">' + field('recordings_dir', 'Recordings directory', 'text', 'Empty = ' + cur.data_dir + '/recordings') +
-        field('recording_pre_padding_min', 'Padding before (min)', 'number') + field('recording_post_padding_min', 'Padding after (min)', 'number') +
+        field('recording_pre_padding_min', 'Padding before (min)', 'number') + field('recording_post_padding_min', 'Padding after (min)', 'number') + '</div></div>' +
+        '<div class="panel" data-sec="recording"><header><h2>Storage & cleanup</h2></header><div class="form-grid">' +
         field('recordings_keep_days', 'Delete recordings older than (days)', 'number', '0 = never') +
         field('recordings_min_free_gb', 'Minimum free space (GiB)', 'number', 'Below this threshold the oldest recordings are deleted; 0 = disabled') + '</div></div>' +
-        '<div class="panel" data-sec="tuners"><header><h2>Scanning</h2></header><div class="form-grid">' + field('scan_create_channels', 'Create channels automatically', 'bool') +
+        '<div class="panel" data-sec="tuners"><header><h2>Channel discovery</h2></header><div class="form-grid">' + field('scan_create_channels', 'Create channels automatically', 'bool') +
         field('scan_include_radio', 'Add radio stations', 'bool') + field('scan_include_scrambled', 'Add scrambled channels', 'bool') +
-        field('scan_lock_timeout_ms', 'Lock timeout (ms)', 'number', 'Si2168 usually locks DVB-T2 within ~1–2 s') +
+        field('scan_lock_timeout_ms', 'Lock timeout (ms)', 'number', 'Si2168 usually locks DVB-T2 within ~1–2 s') + '</div></div>' +
+        '<div class="panel" data-sec="tuners"><header><h2>Background scanning</h2></header><div class="form-grid">' +
         field('idle_scan_hours', 'Background scan every (h)', 'number', 'Rescans saved muxes (and the NIT) on an idle adapter; stops as soon as someone starts watching or recording. 0 = off') +
         field('idle_scan_quiet_minutes', 'Start after all tuners are idle for (min)', 'number') +
         field('idle_scan_follow_nit', 'Background scan: follow the NIT to new muxes', 'bool') +
@@ -2197,10 +2233,15 @@
       });
       return s;
     }
-    api('GET', '/api/settings').then(function (s) { cur = s; render(); }).catch(fail);
-    var sv = $('#set-save');
+    var body = $('#set-body', view);
+    api('GET', '/api/settings').then(function (s) { if (view.contains(body)) { cur = s; render(); } }).catch(fail);
+    var sv = $('#set-save', view);
     if (sv) sv.addEventListener('click', function () {
-      api('PUT', '/api/settings', collect()).then(function () { toast('Settings saved'); return api('GET', '/api/settings'); }).then(function (s) { cur = s; render(); }).catch(fail);
+      if (!cur || saving) return;
+      saving = true; showSection();
+      api('PUT', '/api/settings', collect()).then(function () { toast('Settings saved'); return api('GET', '/api/settings'); }).then(function (s) { cur = s; if (view.contains(sv)) render(); }).catch(fail).then(function () {
+        saving = false; if (view.contains(sv)) showSection();
+      });
     });
   }
 

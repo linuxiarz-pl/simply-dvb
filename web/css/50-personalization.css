@@ -38,3 +38,25 @@ html[data-motion=off] *:not(.spinner) { transition: none !important; animation: 
 .lang-select { background: var(--panel); color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius); font: 11px var(--mono); min-height: 28px; padding: 3px 6px; cursor: pointer; max-width: 220px; }
 .lang-select:hover, .lang-select:focus { color: var(--text); border-color: var(--accent); outline: none; }
 #lang-switch .lang-select { width: auto; }
+
+/* Settings: group related entries within the shared horizontal tabs. */
+.settings-tab-group { display: flex; flex: 0 0 auto; gap: 2px; }
+.settings-tab-group + .settings-tab-group { margin-left: 6px; padding-left: 6px; border-left: 1px solid var(--line); }
+.settings-content { min-width: 0; }
+.settings-section-head { margin: 0 0 12px; }
+.settings-section-head h2 { font-size: 18px; }
+.settings-section-head p { margin: 4px 0 0; }
+.settings-content .panel > header { padding-bottom: 9px; border-bottom: 1px solid var(--line); }
+.settings-content .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 14px 18px; align-items: start; }
+.settings-content .form-grid > label { min-width: 0; }
+.settings-content .form-grid .hint { line-height: 1.45; }
+.settings-content .settings-toggle { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel2); }
+.settings-content .settings-toggle .hint { margin: 4px 0 0 23px; }
+.settings-content .settings-toggle input { flex: 0 0 auto; }
+.settings-content .pref-row > div { min-width: 0; }
+.settings-content .pref-row .seg { max-width: 100%; flex-wrap: wrap; }
+.settings-content .pref-row .seg button { flex: 1 1 auto; }
+@media (max-width: 640px) {
+  .settings-content .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .settings-content .settings-toggle .hint { margin-left: 0; }
+}

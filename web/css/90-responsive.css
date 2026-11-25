@@ -44,9 +44,6 @@
   .np > .actions { flex-direction: row; flex-wrap: wrap; }
   .np > .actions .btn { flex: 1 1 auto; justify-content: center; }
   .np .desc { max-height: 9em; }
-  .tabs { overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
-  .tabs::-webkit-scrollbar { display: none; }
-  .tabs button { white-space: nowrap; flex: 0 0 auto; }
   .modal { padding: 10px 6px; }
   .modal-card, .modal-card.wide { padding: 12px; }
   .filters { gap: 6px; }

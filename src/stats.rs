@@ -25,7 +25,10 @@ pub struct Sample {
     pub rss: Option<u64>,
     /// Highest thermal zone temperature, °C.
     pub temp: Option<f64>,
+    /// System load averages over 1, 5 and 15 minutes.
     pub load1: Option<f64>,
+    pub load5: Option<f64>,
+    pub load15: Option<f64>,
     /// Bytes/s sent to stream clients (TS + HLS).
     pub out_bps: f64,
     /// Bytes/s written by recordings.
@@ -188,10 +191,11 @@ impl SysProbe {
     }
 }
 
-/// 1-minute load average (None where the OS has none).
+/// System load averages over 1, 5 and 15 minutes (None where unavailable).
 pub fn load_average() -> Option<[f64; 3]> {
     let l = sysinfo::System::load_average();
-    (l.one > 0.0 || l.five > 0.0 || l.fifteen > 0.0).then_some([l.one, l.five, l.fifteen])
+    (cfg!(target_os = "linux") || l.one > 0.0 || l.five > 0.0 || l.fifteen > 0.0)
+        .then_some([l.one, l.five, l.fifteen])
 }
 
 /// Sampler loop (runs for the lifetime of the server).
@@ -296,6 +300,7 @@ pub async fn sampler_task(state: State) {
             };
             tuners.push((s.id.clone(), ts));
         }
+        let load = load_average();
         let sample = Sample {
             t,
             cpu: probe.cpu(),
@@ -303,7 +308,9 @@ pub async fn sampler_task(state: State) {
             mem: probe.mem_used_pct(),
             rss: probe.rss(),
             temp: probe.temperature(),
-            load1: load_average().map(|l| l[0]),
+            load1: load.map(|l| l[0]),
+            load5: load.map(|l| l[1]),
+            load15: load.map(|l| l[2]),
             out_bps,
             rec_bps,
             out_ts_bps,
@@ -335,6 +342,30 @@ pub async fn sampler_task(state: State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_load_averages() {
+        let stats = Stats::default();
+        stats.push(
+            Sample {
+                t: 1,
+                load1: Some(0.0),
+                load5: Some(0.75),
+                load15: Some(1.25),
+                ..Default::default()
+            },
+            vec![],
+        );
+        stats.push(Sample { t: 2, ..Default::default() }, vec![]);
+        let history = serde_json::to_value(stats.history(0)).unwrap();
+        let samples = history["samples"].as_array().unwrap();
+        assert_eq!(samples[0]["load1"], serde_json::json!(0.0));
+        assert_eq!(samples[0]["load5"], serde_json::json!(0.75));
+        assert_eq!(samples[0]["load15"], serde_json::json!(1.25));
+        for key in ["load1", "load5", "load15"] {
+            assert!(samples[1][key].is_null());
+        }
+    }
 
     #[test]
     fn history_window_and_since() {
