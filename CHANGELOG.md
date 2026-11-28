@@ -1,5 +1,15 @@
 # Changelog / Historia zmian
 
+## Unreleased
+
+### Fixed
+- OTA EPG: no more holes on multiplexes whose EIT is re-generated (e.g. DVB-T on cable). Neighbouring events that overlap by a minute or two no longer delete each other; only an event that overlaps another by more than half replaces it. A weaker EIT table (present/following, another multiplex) only fills gaps and never deletes or overwrites the multiplex's own schedule.
+- VLC buttons (TV, channel list, player) and `/playlist.m3u` for a signed-in panel user: stream links carry a temporary playback ticket (valid 24 h, watching only), so VLC plays at once without a token. Public channel links keep their `share=` code in the VLC playlist.
+
+### Poprawki
+- EPG z anteny: koniec z dziurami na multipleksach z przepisywanym EIT (np. DVB-T w kablówce). Sąsiednie audycje zachodzące na siebie o minutę–dwie już się wzajemnie nie kasują; audycję zastępuje tylko taka, która pokrywa ją w ponad połowie. Słabsza tablica EIT (teraz/następny, inny multipleks) tylko uzupełnia luki i nie kasuje ani nie nadpisuje własnego harmonogramu multipleksu.
+- Przyciski VLC (TV, lista kanałów, odtwarzacz) i `/playlist.m3u` dla zalogowanego użytkownika panelu: linki strumieni zawierają tymczasowy bilet odtwarzania (ważny 24 h, tylko oglądanie), więc VLC odtwarza od razu, bez tokenu. Publiczne linki kanału zachowują kod `share=` w playliście VLC.
+
 ## 0.1.26
 
 ### Changed

@@ -120,11 +120,16 @@ pub fn tvh_m3u(channels: &[Channel], base: &str, auth_q: &str, profile: &str) ->
     out
 }
 
-/// tvheadend-style authentication parameter (`auth=<token>`).
-fn auth_param(a: &StreamAccess) -> String {
+/// tvheadend-style authentication parameter (`auth=<token>`; `ticket=` for a panel user,
+/// whose cookie does not reach VLC; `share=` for a public channel link).
+fn auth_param(a: &StreamAccess, q: &StreamQuery) -> String {
     match a {
         StreamAccess::Token(t) => format!("auth={}", t.token),
-        _ => String::new(),
+        StreamAccess::Share(_) => q
+            .share_param()
+            .map(|s| format!("share={s}"))
+            .unwrap_or_default(),
+        _ => a.link_query(),
     }
 }
 
@@ -164,7 +169,7 @@ pub async fn playlist_all(
     let base = auth::base_url(&state, peer, &headers);
     let channels = state.db.channels().await.unwrap_or_default();
     m3u_response(
-        tvh_m3u(&channels, &base, &auth_param(&ctx.access), &profile),
+        tvh_m3u(&channels, &base, &auth_param(&ctx.access, &q), &profile),
         "channels.m3u",
     )
 }
@@ -219,7 +224,7 @@ pub async fn playlist_one(
     let body = tvh_m3u(
         std::slice::from_ref(&c),
         &base,
-        &auth_param(&ctx.access),
+        &auth_param(&ctx.access, &q),
         &profile,
     );
     m3u_response(body, &format!("{}.m3u", crate::recorder::sanitize(&c.name)))

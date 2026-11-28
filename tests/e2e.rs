@@ -373,6 +373,42 @@ async fn full_flow() {
         String::from_utf8(one).unwrap().matches("#EXTINF").count(),
         1
     );
+    // a panel user's VLC button (outside the open network): the links carry a playback
+    // ticket, because VLC has no panel cookie
+    let (st, body) = call(
+        &env.wan,
+        Method::GET,
+        &format!("/playlist/channelid/{id1}"),
+        &c,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let m3u = String::from_utf8(body).unwrap();
+    let ticket = m3u
+        .split("ticket=")
+        .nth(1)
+        .and_then(|r| r.split('&').next())
+        .expect("ticket in the VLC playlist")
+        .to_string();
+    let (st, _) = call(&env.wan, Method::GET, &format!("/playlist/channelid/{id1}"), "", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, again) = call(
+        &env.wan,
+        Method::GET,
+        &format!("/playlist/channelid/{id1}?ticket={ticket}"),
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // the same ticket is reused, not a new one per download
+    assert!(String::from_utf8(again).unwrap().contains(&format!("ticket={ticket}")));
+    let (st, _) = call(&env.wan, Method::GET, "/playlist/channelid/1?ticket=wrong", "", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, body) = call(&env.wan, Method::GET, "/playlist.m3u", &c, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(body).unwrap().contains(&format!("ticket={ticket}")));
     // HTTP Basic with a panel login (like tvheadend clients)
     let basic = format!("Basic {}", base64_encode("admin:haslo-admina"));
     let res = env

@@ -215,6 +215,16 @@ impl StreamAccess {
         }
     }
 
+    /// Like [`query`](Self::query), for links that leave the browser (M3U for VLC and
+    /// other players): a panel user's cookie does not go with them, so they get a
+    /// temporary playback ticket instead.
+    pub fn link_query(&self) -> String {
+        match self {
+            StreamAccess::Session(u) => format!("ticket={}", issue_view_ticket(u.id)),
+            _ => self.query(),
+        }
+    }
+
     pub fn allows_channel(&self, channel_id: i64) -> bool {
         match self {
             StreamAccess::Share(c) => *c == channel_id,
@@ -265,6 +275,55 @@ fn ticket_password(t: &str) -> Option<String> {
     m.get(t)
         .filter(|(_, at)| at.elapsed() < Duration::from_secs(600))
         .map(|(pw, _)| pw.clone())
+}
+
+/// How long a playback ticket put into a panel user's VLC/M3U links stays valid.
+pub const VIEW_TICKET_TTL: Duration = Duration::from_secs(24 * 3600);
+
+type ViewTickets = std::sync::Mutex<std::collections::HashMap<String, (i64, Instant)>>;
+
+fn view_tickets() -> &'static ViewTickets {
+    static T: std::sync::OnceLock<ViewTickets> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// A playback ticket for a user signed in to the panel: the M3U they download (the VLC
+/// button) carries `?ticket=` in its stream links, because VLC has no panel cookie. Valid
+/// for [`VIEW_TICKET_TTL`]; one ticket per user is reused while it has more than half of
+/// its life left, so every download does not mint a new one.
+pub fn issue_view_ticket(user_id: i64) -> String {
+    let mut m = view_tickets().lock().unwrap();
+    m.retain(|_, (_, at)| at.elapsed() < VIEW_TICKET_TTL);
+    if let Some((t, _)) = m
+        .iter()
+        .find(|(_, (u, at))| *u == user_id && at.elapsed() < VIEW_TICKET_TTL / 2)
+    {
+        return t.clone();
+    }
+    let t = random_token(32);
+    m.insert(t.clone(), (user_id, Instant::now()));
+    t
+}
+
+fn view_ticket_user(t: &str) -> Option<i64> {
+    let m = view_tickets().lock().unwrap();
+    m.get(t)
+        .filter(|(_, at)| at.elapsed() < VIEW_TICKET_TTL)
+        .map(|(u, _)| *u)
+}
+
+/// Forgets a user's playback tickets (password change, user deleted).
+pub fn revoke_view_tickets(user_id: i64) {
+    view_tickets().lock().unwrap().retain(|_, (u, _)| *u != user_id);
+}
+
+/// The panel user behind a playback ticket. The ticket travels in a file, so it opens
+/// watching only: recording rights stay with the panel and the user's own login.
+async fn view_ticket_access(state: &State, t: &str) -> Option<User> {
+    let uid = view_ticket_user(t)?;
+    let mut u = state.db.user(uid).await.ok().flatten()?;
+    u.role = "viewer".into();
+    Some(u)
 }
 
 /// Does `user` log in with this entry? An access token opens access on its own (any user
@@ -347,6 +406,9 @@ pub async fn stream_access(
 ) -> Option<StreamAccess> {
     let open = ip_in(&state.settings.read().unwrap().stream_open_cidrs, ip);
     if let Some(t) = q.token.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(u) = view_ticket_access(state, t).await {
+            return Some(StreamAccess::Session(u));
+        }
         // a token sent from the open local network is still checked (so the panel shows
         // which device uses it), but a wrong or disabled one does not lock the LAN out
         return match check_token(state, t, ip).await {

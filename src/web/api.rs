@@ -683,6 +683,7 @@ pub async fn change_password(
         .db
         .update_user(u.id, Some(&auth::hash_password(&r.new)?), None)
         .await?;
+    auth::revoke_view_tickets(u.id);
     ok()
 }
 
@@ -1850,6 +1851,9 @@ pub async fn user_update(
         .db
         .update_user(id, hash.as_deref(), r.role.as_deref())
         .await?;
+    if hash.is_some() {
+        auth::revoke_view_tickets(id);
+    }
     ok()
 }
 
@@ -1862,6 +1866,7 @@ pub async fn user_delete(
         return Err(ApiError::bad("you cannot delete your own account"));
     }
     state.db.delete_user(id).await?;
+    auth::revoke_view_tickets(id);
     ok()
 }
 

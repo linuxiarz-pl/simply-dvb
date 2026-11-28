@@ -55,6 +55,13 @@ impl StreamQuery {
             share: self.share.clone(),
         }
     }
+    /// The public-link code, URL-safe, to carry it on into links.
+    pub(crate) fn share_param(&self) -> Option<String> {
+        self.share
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| url::form_urlencoded::byte_serialize(s.as_bytes()).collect())
+    }
     pub(crate) fn profile(&self) -> Result<String, ApiError> {
         Ok(pipeline::normalize_profile(self.profile.as_deref().unwrap_or("pass")).to_string())
     }
@@ -157,7 +164,7 @@ pub async fn playlist(
     if let Some(g) = q.group.as_deref().filter(|s| !s.is_empty()) {
         channels.retain(|c| c.grp == g);
     }
-    let auth_q = ctx.access.query();
+    let auth_q = ctx.access.link_query();
     let body = crate::m3u::build(
         &channels,
         &crate::m3u::M3uOptions {

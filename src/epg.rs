@@ -2,7 +2,7 @@
 //! importing external XMLTV sources and exporting XMLTV.
 
 use crate::app::State;
-use crate::db::{now, Channel, NewEpg};
+use crate::db::{eit_rank, now, Channel, NewEpg};
 use crate::ts::si::EpgItem;
 use crate::ts::tables::genre_name;
 use crate::tuner::Priority;
@@ -86,6 +86,7 @@ pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<EpgBatch>
                     description: e.description.clone(),
                     genre: e.genre.and_then(genre_name).unwrap_or("").to_string(),
                     rating: e.rating.map(|r| r as i64),
+                    rank: eit_rank(it.table_id),
                 });
             }
         }
@@ -559,6 +560,7 @@ pub async fn import_xml(state: &State, xml: &str) -> Result<(usize, usize)> {
                 description: p.desc.clone(),
                 genre: p.category.clone(),
                 rating: None,
+                rank: 3,
             });
         }
     }
