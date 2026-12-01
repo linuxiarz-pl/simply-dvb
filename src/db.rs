@@ -826,6 +826,15 @@ impl Db {
         Ok(())
     }
 
+    /// Makes the mux due for an EPG grab again (after EIT data could not be stored).
+    pub async fn clear_mux_epg_time(&self, id: i64) -> Result<()> {
+        sqlx::query("UPDATE muxes SET last_epg = NULL WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_mux_epg_time(&self, id: i64) -> Result<()> {
         sqlx::query("UPDATE muxes SET last_epg = ? WHERE id = ?")
             .bind(now())
@@ -1068,7 +1077,7 @@ impl Db {
     /// but only as far as the first free number, so the rest of the numbering (gaps,
     /// blocks such as 100+) stays as it is. The old number of the channel stays free.
     pub async fn move_channel(&self, id: i64, number: i64) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let others: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT id, number FROM channels WHERE id != ? AND number >= ? ORDER BY number, name",
         )
@@ -1102,7 +1111,7 @@ impl Db {
     }
 
     pub async fn reorder_channels(&self, ids: &[i64]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let all: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels ORDER BY number, name")
             .fetch_all(&mut *tx)
             .await?;
@@ -1127,7 +1136,7 @@ impl Db {
 
     /// Stores EPG. `ota = true` does not overwrite XMLTV data.
     pub async fn upsert_epg(&self, events: &[NewEpg], source: &str) -> Result<usize> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut n = 0;
         // Same test as `overlaps_much`, in SQL: ?1 = new start, ?2 = new stop.
         const MUCH: &str = "(MIN(stop, ?2) - MAX(start, ?1)) * 2 > MAX(MIN(stop - start, ?2 - ?1), 1)";

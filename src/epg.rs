@@ -22,6 +22,10 @@ use tokio::sync::mpsc;
 pub struct EpgSession {
     schedule_saved: AtomicBool,
     last_marked: AtomicI64,
+    /// Some EIT data of this session could not be stored. The reader skips sections it
+    /// has already seen (same CRC), so they will not come again in this session: the
+    /// mux must not count as refreshed, a later grab (fresh session) fills the hole.
+    store_failed: AtomicBool,
 }
 
 pub struct EpgBatch {
@@ -36,6 +40,7 @@ impl EpgSession {
     fn should_mark(&self, mature: bool, new_schedule: bool, at: i64) -> bool {
         let last = self.last_marked.load(Ordering::Relaxed);
         mature && self.schedule_saved.load(Ordering::Relaxed)
+            && !self.store_failed.load(Ordering::Relaxed)
             && (last == 0 || (new_schedule && at - last >= 60))
     }
 }
@@ -92,7 +97,15 @@ pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<EpgBatch>
         }
         if !out.is_empty() {
             let began = Instant::now();
-            let res = state.db.upsert_epg(&out, "ota").await;
+            // The batch cannot be fetched again from the reader, so a transient
+            // "database is locked" (scan, XMLTV import, cleanup) must not lose it.
+            let mut res = state.db.upsert_epg(&out, "ota").await;
+            for delay in [1u64, 2, 4, 8] {
+                let Err(e) = &res else { break };
+                tracing::debug!("storing EPG failed, retrying in {delay} s: {e:#}");
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                res = state.db.upsert_epg(&out, "ota").await;
+            }
             let ms = began.elapsed().as_millis();
             if ms > 300 {
                 tracing::warn!("storing {} EPG events took {ms} ms", out.len());
@@ -108,7 +121,15 @@ pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<EpgBatch>
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("storing EPG: {e:#}");
+                    tracing::warn!(
+                        "storing EPG ({} events, mux #{}): {e:#}; the mux will be grabbed again",
+                        out.len(),
+                        batch.mux_id
+                    );
+                    batch.session.store_failed.store(true, Ordering::Relaxed);
+                    if let Err(e) = state.db.clear_mux_epg_time(batch.mux_id).await {
+                        tracing::warn!("marking EPG due again: {e:#}");
+                    }
                     continue;
                 }
             }
