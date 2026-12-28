@@ -18,6 +18,10 @@ const T_UUID: u8 = 8;
 
 /// Largest message accepted from a client.
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+/// Longest message before the client has signed in (hello, authenticate).
+pub const MAX_ANONYMOUS: usize = 64 * 1024;
+/// Deepest nesting of maps and lists accepted from a client (real messages use 2–3).
+const MAX_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
@@ -107,7 +111,7 @@ impl Msg {
 
     /// Decodes a message body (without the length prefix).
     pub fn decode(body: &[u8]) -> Result<Msg> {
-        Ok(Msg(decode_fields(body, false)?
+        Ok(Msg(decode_fields(body, false, 0)?
             .into_iter()
             .map(|(k, v)| (k.unwrap_or_default(), v))
             .collect()))
@@ -162,7 +166,12 @@ fn encode_fields(fields: &[(String, Val)], out: &mut Vec<u8>) {
     }
 }
 
-fn decode_fields(mut b: &[u8], list: bool) -> Result<Vec<(Option<String>, Val)>> {
+fn decode_fields(mut b: &[u8], list: bool, depth: usize) -> Result<Vec<(Option<String>, Val)>> {
+    // each level is a recursive call: a message nested thousands of times would overflow
+    // the stack and end the whole server
+    if depth > MAX_DEPTH {
+        bail!("HTSMSG nested too deeply");
+    }
     let mut out = Vec::new();
     while !b.is_empty() {
         if b.len() < 6 {
@@ -178,7 +187,7 @@ fn decode_fields(mut b: &[u8], list: bool) -> Result<Vec<(Option<String>, Val)>>
         let data = &b[6 + nl..6 + nl + dl];
         b = &b[6 + nl + dl..];
         let v = match t {
-            T_MAP => Val::Map(Msg(decode_fields(data, false)?
+            T_MAP => Val::Map(Msg(decode_fields(data, false, depth + 1)?
                 .into_iter()
                 .map(|(k, v)| (k.unwrap_or_default(), v))
                 .collect())),
@@ -193,7 +202,7 @@ fn decode_fields(mut b: &[u8], list: bool) -> Result<Vec<(Option<String>, Val)>>
             T_STR => Val::Str(String::from_utf8_lossy(data).to_string()),
             T_BIN | T_UUID => Val::Bin(data.to_vec()),
             T_LIST => Val::List(
-                decode_fields(data, true)?
+                decode_fields(data, true, depth + 1)?
                     .into_iter()
                     .map(|(_, v)| v)
                     .collect(),
@@ -249,5 +258,21 @@ mod tests {
         // field layout: type, namelen, datalen (big-endian), name, data
         assert_eq!(&enc[4..10], &[T_STR, 6, 0, 0, 0, 5]);
         assert_eq!(&enc[10..21], b"methodhello");
+    }
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        let nest = |n: usize| {
+            let mut b: Vec<u8> = Vec::new();
+            for _ in 0..n {
+                let mut o = vec![T_LIST, 0];
+                o.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                o.extend_from_slice(&b);
+                b = o;
+            }
+            b
+        };
+        assert!(Msg::decode(&nest(8)).is_ok());
+        assert!(Msg::decode(&nest(5000)).is_err());
     }
 }

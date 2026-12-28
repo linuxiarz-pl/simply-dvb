@@ -66,21 +66,23 @@ pub async fn login(
     }
     let user = state.db.user_by_name(req.username.trim()).await?;
     let valid = match &user {
-        Some(u) => auth::verify_password(&req.password, &u.password_hash),
+        Some(u) => auth::check_password(&req.password, &u.password_hash).await,
         None => {
             // constant response time
-            let _ = auth::verify_password(&req.password, "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$Z2V0IG91dCBvZiBoZXJlIHBsZWFzZSBwbGVhc2U");
+            let _ = auth::check_password(&req.password, "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$Z2V0IG91dCBvZiBoZXJlIHBsZWFzZSBwbGVhc2U").await;
             false
         }
     };
     let Some(user) = user.filter(|_| valid) else {
         auth::login_failed(&state, ip);
-        tracing::warn!(target: "access", "failed login '{}' from {ip}", req.username);
+        let name: String = req.username.chars().take(64).collect();
+        tracing::warn!(target: "access", "failed login {name:?} from {ip}");
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "invalid username or password".into(),
         ));
     };
+    auth::login_ok(&state, ip);
     let token = auth::random_token(32);
     let ttl = state.settings().session_hours as i64 * 3600;
     state
@@ -673,7 +675,7 @@ pub async fn change_password(
     Extension(CurrentUser(u)): Extension<CurrentUser>,
     Json(r): Json<PasswordReq>,
 ) -> ApiResult<Value> {
-    if !auth::verify_password(&r.current, &u.password_hash) {
+    if !auth::check_password(&r.current, &u.password_hash).await {
         return Err(ApiError::bad("current password is incorrect"));
     }
     if r.new.chars().count() < 8 {
@@ -698,7 +700,7 @@ pub async fn status(AxState(state): AxState<State>) -> ApiResult<Value> {
         .map(|m| (m.id, m))
         .collect();
     let channels = state.db.channels().await?;
-    let services = state.db.services(None).await?;
+    let counts = state.db.status_counts().await?;
     let tuners: Vec<Value> = state
         .tuners
         .status()
@@ -729,9 +731,6 @@ pub async fn status(AxState(state): AxState<State>) -> ApiResult<Value> {
             })
         })
         .collect();
-    let recs = state.db.recordings().await?;
-    let sched = recs.iter().filter(|r| r.status == "scheduled").count();
-    let running = recs.iter().filter(|r| r.status == "recording").count();
     let rec_dir = state.recordings_dir();
     let disk = disk_free(&rec_dir);
     let scan = state.scan.progress.lock().unwrap().clone();
@@ -744,13 +743,13 @@ pub async fn status(AxState(state): AxState<State>) -> ApiResult<Value> {
         "clients": state.clients.list().iter().map(|c| client_json(c)).collect::<Vec<_>>(),
         "counts": {
             "muxes": muxes.len(),
-            "services": services.len(),
+            "services": counts.services,
             "channels": channels.len(),
             "channels_enabled": channels.iter().filter(|c| c.enabled).count(),
             "epg_events": state.db.epg_count().await?,
-            "recordings_scheduled": sched,
-            "recordings_running": running,
-            "recordings_total": recs.len(),
+            "recordings_scheduled": counts.scheduled,
+            "recordings_running": counts.recording,
+            "recordings_total": counts.recordings,
         },
         "disk": disk,
         "scan": { "running": scan.running, "done": scan.done, "total": scan.total },
@@ -1650,7 +1649,7 @@ pub async fn recording_create(
             stop,
         )
     };
-    if stop <= start || stop - start > 12 * 3600 {
+    if stop <= start || stop.saturating_sub(start) > crate::recorder::MAX_SECS {
         return Err(ApiError::bad("invalid recording time (max. 12 h)"));
     }
     if stop < now() {
@@ -1702,8 +1701,8 @@ pub async fn recording_update(
             "only scheduled or running recordings can be changed",
         ));
     }
-    if r.stop <= r.start {
-        return Err(ApiError::bad("end must be after start"));
+    if r.stop <= r.start || r.stop.saturating_sub(r.start) > crate::recorder::MAX_SECS {
+        return Err(ApiError::bad("invalid recording time (max. 12 h)"));
     }
     state
         .db
@@ -1740,8 +1739,21 @@ pub async fn recording_delete(
 
 // ------------------------------------------------------------ settings
 
-pub async fn settings_get(AxState(state): AxState<State>) -> Js {
-    let mut v = json!(state.settings());
+pub async fn settings_get(
+    AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
+) -> Js {
+    let mut s = state.settings();
+    if u.role != "admin" {
+        // source addresses may carry a login or a key
+        for x in &mut s.xmltv_sources {
+            x.url = url::Url::parse(&x.url)
+                .ok()
+                .and_then(|p| Some(format!("{}://{}/…", p.scheme(), p.host_str()?)))
+                .unwrap_or_default();
+        }
+    }
+    let mut v = json!(s);
     v["profiles"] = json!(crate::pipeline::PROFILES
         .iter()
         .map(|(k, d)| json!({"id": k, "name": d}))
@@ -2059,6 +2071,7 @@ pub async fn token_delete(AxState(state): AxState<State>, Path(id): Path<i64>) -
 /// Ready-made M3U/EPG URLs to copy in the panel.
 pub async fn links(
     AxState(state): AxState<State>,
+    Extension(CurrentUser(u)): Extension<CurrentUser>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> ApiResult<Value> {
@@ -2101,7 +2114,11 @@ pub async fn links(
     };
     let mut list = vec![mk("Local network (no token)".into(), "", "")];
     // links work with access tokens only (a TV user's password never goes into a URL)
-    for t in tokens.iter().filter(|t| t.enabled && !t.is_user()) {
+    // and only an administrator sees them: a token may allow recording, a viewer may not
+    for t in tokens
+        .iter()
+        .filter(|t| u.role == "admin" && t.enabled && !t.is_user())
+    {
         list.push(mk(
             format!("Token: {}", t.name),
             &format!("?token={}", t.token),

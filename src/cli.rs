@@ -431,7 +431,14 @@ pub async fn token(db: &Db, cmd: TokenCmd) -> Result<()> {
             }
             t.token = p.clone();
             db.update_token(&t).await?;
-            println!("{} {name}: {p}", if t.is_user() { "New password of" } else { "New token of" });
+            println!(
+                "{} {name}: {p}",
+                if t.is_user() {
+                    "New password of"
+                } else {
+                    "New token of"
+                }
+            );
         }
         TokenCmd::Enable { name } => {
             let mut t = token_by_name(db, &name).await?;

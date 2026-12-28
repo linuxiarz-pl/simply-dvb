@@ -276,6 +276,65 @@ async fn full_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+    // … and does not see tokens, accounts or logs either
+    for p in [
+        "/api/backup",
+        "/api/backup/database",
+        "/api/logs",
+        "/api/logs/download",
+        "/api/tokens",
+        "/api/users",
+    ] {
+        let (st, _) = call(&env.lan, Method::GET, p, &vc, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{p}");
+    }
+    let (st, _) = call(&env.lan, Method::GET, "/api/settings", &vc, None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // another website cannot delete recordings through a browser on the open network
+    for (from, want) in [
+        ("http://evil.example/", StatusCode::FORBIDDEN),
+        ("http://tv.lan/", StatusCode::OK),
+    ] {
+        let res = env
+            .lan
+            .clone()
+            .oneshot(
+                Request::get("/api/dvr/entry/remove?uuid=999")
+                    .header(header::HOST, "tv.lan")
+                    .header(header::USER_AGENT, "Mozilla/5.0")
+                    .header(header::REFERER, from)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), want);
+    }
+
+    // text is compressed on request, streams never
+    let gz = |uri: &str| {
+        Request::get(uri)
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let index = String::from_utf8(call(&env.lan, Method::GET, "/", "", None).await.1).unwrap();
+    let js = index.split("src=\"").nth(1).unwrap();
+    let js = js.split('"').next().unwrap();
+    let res = env.lan.clone().oneshot(gz(js)).await.unwrap();
+    assert_eq!(res.headers()[header::CONTENT_ENCODING], "gzip");
+    let res = env.lan.clone().oneshot(gz("/")).await.unwrap();
+    assert!(res.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    let res = env
+        .lan
+        .clone()
+        .oneshot(gz(&format!("/stream/{id1}.ts")))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!res.headers().contains_key(header::CONTENT_ENCODING));
+    drop(res);
 
     // M3U: LAN without a token, WAN requires a token
     let (st, body) = call(&env.lan, Method::GET, "/playlist.m3u", "", None).await;
@@ -294,6 +353,11 @@ async fn full_flow() {
     )
     .await;
     let token = tok["token"].as_str().unwrap().to_string();
+    // the links page shows tokens to administrators only
+    for (who, seen) in [(&c, true), (&vc, false)] {
+        let l = json_of(&env.lan, Method::GET, "/api/links", who, None).await;
+        assert_eq!(l.to_string().contains(&token), seen);
+    }
     let (st, body) = call(
         &env.wan,
         Method::GET,
@@ -391,7 +455,14 @@ async fn full_flow() {
         .and_then(|r| r.split('&').next())
         .expect("ticket in the VLC playlist")
         .to_string();
-    let (st, _) = call(&env.wan, Method::GET, &format!("/playlist/channelid/{id1}"), "", None).await;
+    let (st, _) = call(
+        &env.wan,
+        Method::GET,
+        &format!("/playlist/channelid/{id1}"),
+        "",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     let (st, again) = call(
         &env.wan,
@@ -403,12 +474,23 @@ async fn full_flow() {
     .await;
     assert_eq!(st, StatusCode::OK);
     // the same ticket is reused, not a new one per download
-    assert!(String::from_utf8(again).unwrap().contains(&format!("ticket={ticket}")));
-    let (st, _) = call(&env.wan, Method::GET, "/playlist/channelid/1?ticket=wrong", "", None).await;
+    assert!(String::from_utf8(again)
+        .unwrap()
+        .contains(&format!("ticket={ticket}")));
+    let (st, _) = call(
+        &env.wan,
+        Method::GET,
+        "/playlist/channelid/1?ticket=wrong",
+        "",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     let (st, body) = call(&env.wan, Method::GET, "/playlist.m3u", &c, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(String::from_utf8(body).unwrap().contains(&format!("ticket={ticket}")));
+    assert!(String::from_utf8(body)
+        .unwrap()
+        .contains(&format!("ticket={ticket}")));
     // HTTP Basic with a panel login (like tvheadend clients)
     let basic = format!("Basic {}", base64_encode("admin:haslo-admina"));
     let res = env
@@ -972,15 +1054,18 @@ async fn htsp_protocol() {
     assert!(r.get("error").is_none());
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn epg_round_reuses_one_tuner_without_linger() {
     let env = setup().await;
     let c = env.cookie.clone();
     json_of(
-        &env.lan, Method::POST, "/api/scan", &c,
+        &env.lan,
+        Method::POST,
+        "/api/scan",
+        &c,
         Some(json!({"preset": "custom", "frequencies_mhz": [538, 610], "follow_nit": false})),
-    ).await;
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let scan = json_of(&env.lan, Method::GET, "/api/scan", &c, None).await;
@@ -990,7 +1075,9 @@ async fn epg_round_reuses_one_tuner_without_linger() {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    }).await.expect("scan did not finish");
+    })
+    .await
+    .expect("scan did not finish");
     let mut settings = env.state.settings();
     settings.epg_grab_seconds = 10;
     settings.epg_grab_interval_hours = 3;
@@ -1011,7 +1098,9 @@ async fn epg_round_reuses_one_tuner_without_linger() {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    }).await.expect("EPG pass did not finish or release tuner");
+    })
+    .await
+    .expect("EPG pass did not finish or release tuner");
     // Fresh muxes must remain idle when the worker is woken again.
     env.state.epg_wakeup.notify_one();
     tokio::time::sleep(Duration::from_secs(2)).await;

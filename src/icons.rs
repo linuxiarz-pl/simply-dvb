@@ -87,8 +87,10 @@ pub fn sniff_image(data: &[u8]) -> Option<&'static str> {
     }
 }
 
+const MAX_ICON: usize = 2 * 1024 * 1024;
+
 pub async fn save_icon(state: &State, channel: &mut Channel, data: &[u8]) -> Result<()> {
-    if data.len() > 2 * 1024 * 1024 {
+    if data.len() > MAX_ICON {
         bail!("icon file is too large (max. 2 MiB)");
     }
     if sniff_image(data).is_none() {
@@ -118,7 +120,7 @@ pub async fn find_icon(state: &State, channel: &mut Channel) -> Result<Option<St
     for t in templates {
         for slug in slug_candidates(&channel.name) {
             let url = t.replace("{slug}", &slug).replace("{name}", &channel.name);
-            let Ok(resp) = state
+            let Ok(mut resp) = state
                 .http
                 .get(&url)
                 .timeout(std::time::Duration::from_secs(10))
@@ -130,7 +132,7 @@ pub async fn find_icon(state: &State, channel: &mut Channel) -> Result<Option<St
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(body) = resp.bytes().await else {
+            let Ok(Some(body)) = crate::epg::read_limited(&mut resp, MAX_ICON).await else {
                 continue;
             };
             if sniff_image(&body).is_some() {

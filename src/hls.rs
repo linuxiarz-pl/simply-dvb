@@ -242,11 +242,7 @@ async fn run_session(state: &State, sess: &Arc<HlsSession>) -> Result<()> {
         stream.adapter,
         sess.profile
     );
-    let mut segmenter = Segmenter::new(
-        ServiceFilter::new(None, None),
-        settings.hls_segment(),
-        0,
-    );
+    let mut segmenter = Segmenter::new(ServiceFilter::new(None, None), settings.hls_segment(), 0);
     let mut aligner = Aligner::new();
     let mut last_data = Instant::now();
     loop {

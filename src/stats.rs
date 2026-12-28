@@ -175,7 +175,7 @@ impl SysProbe {
     fn mem_used_pct(&self) -> Option<f64> {
         let total = self.sys.total_memory() as f64;
         let avail = self.sys.available_memory() as f64;
-        (total > 0.0).then(|| (total - avail) * 100.0 / total)
+        (total > 0.0).then_some((total - avail) * 100.0 / total)
     }
 
     /// Hottest sensor (°C).
@@ -356,7 +356,13 @@ mod tests {
             },
             vec![],
         );
-        stats.push(Sample { t: 2, ..Default::default() }, vec![]);
+        stats.push(
+            Sample {
+                t: 2,
+                ..Default::default()
+            },
+            vec![],
+        );
         let history = serde_json::to_value(stats.history(0)).unwrap();
         let samples = history["samples"].as_array().unwrap();
         assert_eq!(samples[0]["load1"], serde_json::json!(0.0));

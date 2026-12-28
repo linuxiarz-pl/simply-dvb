@@ -24,6 +24,14 @@ pub struct RecIndex {
     pub complete: bool,
 }
 
+/// Longest recording (seconds, without padding).
+pub const MAX_SECS: i64 = 12 * 3600;
+
+/// Padding in minutes as a client sent it, in seconds and within reason.
+pub fn padding_secs(minutes: i64) -> i64 {
+    minutes.clamp(0, 180) * 60
+}
+
 pub fn index_path(file: &Path) -> PathBuf {
     let mut p = file.as_os_str().to_owned();
     p.push(".idx.json");

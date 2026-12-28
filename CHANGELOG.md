@@ -1,14 +1,52 @@
 # Changelog / Historia zmian
 
-## Unreleased
+## 0.1.27
 
 ### Fixed
+- Scan (also the daily background one): data left in the DVR buffer by the previous multiplex is dropped on every retune. It could be read as the next frequency, which gave that multiplex a foreign TSID (its channels stopped getting EPG until a later correct scan) and created duplicate channels. A result identical to the previous frequency is now read again before it is stored.
 - OTA EPG: no more holes on multiplexes whose EIT is re-generated (e.g. DVB-T on cable). Neighbouring events that overlap by a minute or two no longer delete each other; only an event that overlaps another by more than half replaces it. A weaker EIT table (present/following, another multiplex) only fills gaps and never deletes or overwrites the multiplex's own schedule.
 - VLC buttons (TV, channel list, player) and `/playlist.m3u` for a signed-in panel user: stream links carry a temporary playback ticket (valid 24 h, watching only), so VLC plays at once without a token. Public channel links keep their `share=` code in the VLC playlist.
 
+### Security
+- Panel viewers could read the configuration backup, access tokens, TV user passwords (`/api/tokens`, `/api/backup`, `/api/links`), accounts and logs. These are for administrators only now; for viewers, XMLTV source addresses are shortened to the host.
+- HTSP: a deeply nested message sent before signing in could overflow the stack and stop the server. Nesting, the size of messages before sign-in and the number of open files are limited.
+- Another website opened in a browser on the open local network could schedule or delete recordings through the tvheadend API. Such requests are refused; TV apps are not affected.
+- The failed-login limit now also covers TV users (HTTP Basic and HTSP).
+- Logs no longer contain public link codes and pairing secrets; line breaks in requests cannot forge log lines.
+- Channel icons (SVG) and all HTML pages are sent with a Content-Security-Policy. XMLTV and icon downloads are limited while downloading and unpacking.
+- Updated `serde_json`, `quick-xml` and `url` (published advisories).
+- Recordings from TV apps: at most 12 h, padding at most 3 h, like in the panel.
+
+### Changed
+- Panel: scripts and styles are sent compressed (prepared at build time); the guide (XMLTV) and API answers are compressed when the client supports it.
+- Less database work: the overview no longer loads all services and recordings every 2 s, and a panel request takes the write lock at most once a minute.
+- HTTP Basic: a verified panel password is remembered for 5 minutes instead of being hashed with every HLS segment; hashing no longer blocks streams.
+- Panel: refreshes do not pile up on a slow link, the TV guide uses one click handler instead of thousands.
+- HTSP: a failed database read no longer clears the whole guide on the client.
+- HLS opened with a playback ticket (VLC) also gets its segments.
+
 ### Poprawki
+- Skanowanie (także codzienne w tle): przy każdym przestrojeniu odrzucane są dane poprzedniego multipleksu pozostałe w buforze DVR. Mogły zostać odczytane jako następna częstotliwość, przez co multipleks dostawał cudzy TSID (jego kanały traciły EPG do kolejnego poprawnego skanu) i powstawały zdublowane kanały. Wynik identyczny z poprzednią częstotliwością jest przed zapisem odczytywany ponownie.
 - EPG z anteny: koniec z dziurami na multipleksach z przepisywanym EIT (np. DVB-T w kablówce). Sąsiednie audycje zachodzące na siebie o minutę–dwie już się wzajemnie nie kasują; audycję zastępuje tylko taka, która pokrywa ją w ponad połowie. Słabsza tablica EIT (teraz/następny, inny multipleks) tylko uzupełnia luki i nie kasuje ani nie nadpisuje własnego harmonogramu multipleksu.
 - Przyciski VLC (TV, lista kanałów, odtwarzacz) i `/playlist.m3u` dla zalogowanego użytkownika panelu: linki strumieni zawierają tymczasowy bilet odtwarzania (ważny 24 h, tylko oglądanie), więc VLC odtwarza od razu, bez tokenu. Publiczne linki kanału zachowują kod `share=` w playliście VLC.
+
+### Bezpieczeństwo
+- Konto z rolą „viewer” mogło odczytać kopię konfiguracji, tokeny, hasła użytkowników TV (`/api/tokens`, `/api/backup`, `/api/links`), konta i logi. Teraz są tylko dla administratorów; adresy źródeł XMLTV viewer widzi skrócone do hosta.
+- HTSP: głęboko zagnieżdżona wiadomość wysłana przed zalogowaniem mogła przepełnić stos i zatrzymać serwer. Ograniczono zagnieżdżenie, rozmiar wiadomości przed logowaniem i liczbę otwartych plików.
+- Obca strona otwarta w przeglądarce w otwartej sieci lokalnej mogła zlecać i usuwać nagrania przez API tvheadend. Takie żądania są odrzucane; aplikacji TV to nie dotyczy.
+- Limit nieudanych logowań obejmuje też użytkowników TV (HTTP Basic i HTSP).
+- Logi nie zawierają już kodów linków publicznych ani sekretów parowania; znaki końca linii w żądaniu nie podrobią wpisu.
+- Ikony kanałów (SVG) i wszystkie strony HTML mają Content-Security-Policy. Pobieranie XMLTV i ikon jest ograniczane już w trakcie pobierania i rozpakowywania.
+- Zaktualizowano `serde_json`, `quick-xml` i `url` (opublikowane podatności).
+- Nagrania z aplikacji TV: najwyżej 12 h, marginesy najwyżej 3 h, jak w panelu.
+
+### Zmiany
+- Panel: skrypty i style są wysyłane skompresowane (przygotowane przy budowaniu); EPG (XMLTV) i odpowiedzi API są kompresowane, gdy klient to obsługuje.
+- Mniej pracy bazy: Przegląd nie wczytuje już co 2 s wszystkich serwisów i nagrań, a żądania panelu zajmują blokadę zapisu najwyżej raz na minutę.
+- HTTP Basic: sprawdzone hasło panelu jest pamiętane 5 minut zamiast liczenia skrótu przy każdym segmencie HLS; liczenie skrótu nie wstrzymuje strumieni.
+- Panel: odświeżanie nie kumuluje zapytań na wolnym łączu, siatka EPG ma jedną obsługę kliknięć zamiast tysięcy.
+- HTSP: nieudany odczyt bazy nie czyści już całego EPG w kliencie.
+- HLS otwarty z biletem odtwarzania (VLC) dostaje też segmenty.
 
 ## 0.1.26
 

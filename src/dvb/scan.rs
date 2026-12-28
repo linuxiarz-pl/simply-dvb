@@ -34,6 +34,18 @@ pub struct FoundMux {
     pub discovered: Vec<ScanEntry>,
 }
 
+impl FoundMux {
+    /// Same transport stream with the same programmes.
+    pub fn same_stream(&self, other: &FoundMux) -> bool {
+        let sids = |m: &FoundMux| {
+            let mut v: Vec<u16> = m.services.iter().map(|s| s.sid).collect();
+            v.sort_unstable();
+            v
+        };
+        self.onid == other.onid && self.ts_id == other.ts_id && sids(self) == sids(other)
+    }
+}
+
 /// Scan list entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanEntry {
@@ -272,6 +284,34 @@ pub fn scan_frequency(
     }))
 }
 
+/// Like `scan_frequency`, but a result identical to the previously scanned frequency is
+/// read once more after a new tune: storing leftovers of the previous multiplex here would
+/// give this one a foreign TSID (its EPG no longer matches) and duplicate channels.
+/// A stream that really is sent on two frequencies gives the same result again and is kept.
+pub fn scan_frequency_verified(
+    src: &mut dyn Source,
+    params: &TuneParams,
+    previous: Option<&FoundMux>,
+    lock_timeout: Duration,
+    si_timeout: Duration,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<FoundMux>> {
+    let found = scan_frequency(src, params, lock_timeout, si_timeout, cancel)?;
+    match (&found, previous) {
+        (Some(f), Some(p))
+            if f.params.frequency_hz != p.params.frequency_hz && f.same_stream(p) =>
+        {
+            tracing::info!(
+                "{}: same content as {}, reading again",
+                params.describe(),
+                p.params.describe()
+            );
+            scan_frequency(src, params, lock_timeout, si_timeout, cancel)
+        }
+        _ => Ok(found),
+    }
+}
+
 /// Order in which delivery systems are tried for a frequency.
 pub fn systems_order(
     supported: &[DeliverySystem],
@@ -347,5 +387,81 @@ mod tests {
             858_000_000
         );
         assert_eq!(preset("vhf-uhf").unwrap()[7].frequency_hz, 226_500_000);
+    }
+
+    /// Delivers the previous multiplex for the first `stale` tunes, then the right one.
+    struct StaleSource {
+        old: Vec<u8>,
+        new: Vec<u8>,
+        stale: usize,
+        tunes: usize,
+        pos: usize,
+    }
+
+    impl Source for StaleSource {
+        fn tune(&mut self, _p: &TuneParams, _timeout: Duration) -> anyhow::Result<bool> {
+            self.tunes += 1;
+            self.pos = 0;
+            Ok(true)
+        }
+        fn read(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
+            let data = if self.tunes <= self.stale {
+                &self.old
+            } else {
+                &self.new
+            };
+            if self.pos >= data.len() {
+                self.pos = 0;
+            }
+            let n = buf.len().min(data.len() - self.pos);
+            buf[..n].copy_from_slice(&data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+        fn status(&mut self) -> SignalStatus {
+            SignalStatus::default()
+        }
+    }
+
+    #[test]
+    fn leftovers_of_the_previous_mux_are_not_accepted() {
+        let old = GenMux::sample(107, 0x100, &["BBC", "Eleven 1"], 1_700_000_000).generate(2);
+        let new = GenMux::sample(106, 0x200, &["HGTV", "Eleven 2"], 1_700_000_000).generate(2);
+        let cancel = AtomicBool::new(false);
+        let at = |mhz: u64| TuneParams {
+            delsys: DeliverySystem::Dvbt,
+            frequency_hz: mhz * 1_000_000,
+            bandwidth_hz: 8_000_000,
+            ..Default::default()
+        };
+        let t = Duration::from_secs(5);
+        let mut src = StaleSource {
+            old: old.clone(),
+            new: new.clone(),
+            stale: 2,
+            tunes: 0,
+            pos: 0,
+        };
+        let first = scan_frequency_verified(&mut src, &at(746), None, t, t, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.ts_id, 107);
+        let second = scan_frequency_verified(&mut src, &at(754), Some(&first), t, t, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!((second.ts_id, src.tunes), (106, 3));
+
+        // the same stream really sent on two frequencies is still accepted
+        let mut src = StaleSource {
+            old,
+            new,
+            stale: 9,
+            tunes: 0,
+            pos: 0,
+        };
+        let same = scan_frequency_verified(&mut src, &at(754), Some(&first), t, t, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!((same.ts_id, src.tunes), (107, 2));
     }
 }

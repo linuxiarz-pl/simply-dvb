@@ -119,6 +119,13 @@ fn language_packs(dir: &Path) -> String {
     serde_json::to_string(&packs).unwrap()
 }
 
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
 fn hash8(data: &[u8]) -> String {
     let d = Sha256::digest(data);
     d.iter()
@@ -166,6 +173,8 @@ fn main() {
     let js_name = format!("app.{}.js", hash8(js.as_bytes()));
     fs::write(out.join("app.css"), &css).unwrap();
     fs::write(out.join("app.js"), &js).unwrap();
+    fs::write(out.join("app.css.gz"), gzip(css.as_bytes())).unwrap();
+    fs::write(out.join("app.js.gz"), gzip(js.as_bytes())).unwrap();
     fs::write(
         out.join("asset_names.rs"),
         format!(

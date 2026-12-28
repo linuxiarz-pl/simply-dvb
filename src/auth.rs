@@ -36,6 +36,46 @@ pub fn verify_password(pw: &str, hash: &str) -> bool {
     }
 }
 
+/// `verify_password` off the async threads: argon2 is slow on purpose and would hold up
+/// the streams served by the same thread.
+pub async fn check_password(pw: &str, hash: &str) -> bool {
+    let (pw, hash) = (pw.to_string(), hash.to_string());
+    tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
+        .await
+        .unwrap_or(false)
+}
+
+/// Password check for HTTP Basic, which repeats the login with every request (each HLS
+/// segment): a success is remembered for five minutes. The key covers the stored hash, so
+/// a changed password is asked for at once.
+async fn check_basic(user: &User, pw: &str) -> bool {
+    type Seen = std::sync::Mutex<std::collections::HashMap<[u8; 32], Instant>>;
+    static SEEN: std::sync::OnceLock<Seen> = std::sync::OnceLock::new();
+    const TTL: Duration = Duration::from_secs(300);
+    let mut h = Sha256::new();
+    for part in [&user.id.to_string(), &user.password_hash, pw] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    let key: [u8; 32] = h.finalize().into();
+    let seen = SEEN.get_or_init(Default::default);
+    if seen
+        .lock()
+        .unwrap()
+        .get(&key)
+        .is_some_and(|t| t.elapsed() < TTL)
+    {
+        return true;
+    }
+    let ok = check_password(pw, &user.password_hash).await;
+    if ok {
+        let mut m = seen.lock().unwrap();
+        m.retain(|_, t| t.elapsed() < TTL);
+        m.insert(key, Instant::now());
+    }
+    ok
+}
+
 pub fn token_hash(token: &str) -> String {
     let d = Sha256::digest(token.as_bytes());
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -177,6 +217,11 @@ pub fn login_failed(state: &State, ip: IpAddr) {
     e.1 = Instant::now();
 }
 
+/// A correct login clears the address's earlier mistakes.
+pub fn login_ok(state: &State, ip: IpAddr) {
+    state.login_failures.lock().unwrap().remove(&ip);
+}
+
 /// Who obtained access to a stream.
 #[derive(Debug, Clone)]
 pub enum StreamAccess {
@@ -314,7 +359,10 @@ fn view_ticket_user(t: &str) -> Option<i64> {
 
 /// Forgets a user's playback tickets (password change, user deleted).
 pub fn revoke_view_tickets(user_id: i64) {
-    view_tickets().lock().unwrap().retain(|_, (u, _)| *u != user_id);
+    view_tickets()
+        .lock()
+        .unwrap()
+        .retain(|_, (u, _)| *u != user_id);
 }
 
 /// The panel user behind a playback ticket. The ticket travels in a file, so it opens
@@ -437,15 +485,16 @@ pub async fn stream_access(
     }
     // HTTP Basic, like tvheadend: a client account's login and password, or a panel user's
     if let Some((user, pw)) = basic_password(headers) {
+        // the limit covers TV users too: their passwords are chosen by people
+        if !login_allowed(state, ip) {
+            return None;
+        }
         if let Some(t) = check_account(state, Some(Login::Name(&user)), &pw, ip).await {
             return Some(StreamAccess::Token(t));
         }
         // like tvheadend: user login and password (e.g. Kodi, TVHGuide, IPTV apps)
-        if !login_allowed(state, ip) {
-            return None;
-        }
         if let Ok(Some(u)) = state.db.user_by_name(&user).await {
-            if verify_password(&pw, &u.password_hash) {
+            if check_basic(&u, &pw).await {
                 return Some(StreamAccess::Session(u));
             }
         }

@@ -108,9 +108,40 @@ macro_rules! guard {
     }};
 }
 
+/// Did another website make the browser send this? These calls work without a login on the
+/// open local network and, like in tvheadend, also as GET – so any page opened at home
+/// could otherwise delete recordings with a hidden image. TV apps are not browsers and
+/// send none of these headers.
+fn foreign_page(headers: &HeaderMap) -> bool {
+    use axum::http::header;
+    let get = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+    if let Some(site) = get("sec-fetch-site") {
+        return !matches!(site, "same-origin" | "none");
+    }
+    let host = get(header::HOST.as_str()).unwrap_or("");
+    let same = |u: &str| {
+        u.split_once("://")
+            .map(|(_, r)| r.split('/').next().unwrap_or(""))
+            .is_some_and(|h| h.eq_ignore_ascii_case(host))
+    };
+    match get("origin").or(get("referer")) {
+        Some(from) => !same(from),
+        // a browser that hides where the request comes from
+        None => get("user-agent").is_some_and(|u| u.starts_with("Mozilla/")),
+    }
+}
+
 /// Like `guard!`, for requests that change recordings: the account must be allowed to record.
 macro_rules! guard_rec {
     ($state:expr, $peer:expr, $headers:expr, $q:expr, $body:expr) => {{
+        if foreign_page(&$headers) {
+            tracing::warn!(target: "access", "recording request from another website refused ({})", $peer.ip());
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(json!({"error": "request from another website"})),
+            )
+                .into_response();
+        }
         let p = Params::new($q, &$body);
         match public::access(&$state, $peer, &$headers, &p.stream_query()).await {
             Err(r) => return r,
@@ -864,12 +895,13 @@ async fn create_recording(
     pre_min: Option<i64>,
     post_min: Option<i64>,
 ) -> Result<i64, String> {
-    if stop <= start || stop < now() {
+    if stop <= start || stop < now() || stop.saturating_sub(start) > crate::recorder::MAX_SECS {
         return Err("invalid time".into());
     }
     let s = state.settings();
-    let pre = pre_min.unwrap_or(s.recording_pre_padding_min as i64) * 60;
-    let post = post_min.unwrap_or(s.recording_post_padding_min as i64) * 60;
+    let pre = crate::recorder::padding_secs(pre_min.unwrap_or(s.recording_pre_padding_min as i64));
+    let post =
+        crate::recorder::padding_secs(post_min.unwrap_or(s.recording_post_padding_min as i64));
     let id = state
         .db
         .create_recording(channel, title.trim(), desc, start, stop, pre, post)
@@ -1048,6 +1080,30 @@ mod tests {
             assert_eq!(rec_id(&rec_uuid(id)), Some(id));
         }
         assert_eq!(rec_id("zz"), None);
+    }
+
+    #[test]
+    fn other_websites_cannot_change_recordings() {
+        let h = |list: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            m.insert("host", "10.0.0.2:9981".parse().unwrap());
+            for (k, v) in list {
+                m.insert(*k, v.parse().unwrap());
+            }
+            m
+        };
+        let ff = ("user-agent", "Mozilla/5.0 (X11)");
+        assert!(!foreign_page(&h(&[])));
+        assert!(!foreign_page(&h(&[("user-agent", "okhttp/4.12")])));
+        assert!(!foreign_page(&h(&[
+            ff,
+            ("referer", "http://10.0.0.2:9981/x")
+        ])));
+        assert!(!foreign_page(&h(&[ff, ("sec-fetch-site", "same-origin")])));
+        assert!(foreign_page(&h(&[ff, ("referer", "http://evil.example/")])));
+        assert!(foreign_page(&h(&[ff, ("origin", "null")])));
+        assert!(foreign_page(&h(&[ff, ("sec-fetch-site", "cross-site")])));
+        assert!(foreign_page(&h(&[ff])));
     }
 
     #[test]

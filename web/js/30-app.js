@@ -135,9 +135,20 @@
   var app = { me: null, info: null, timers: [], cleanup: [], player: null, modalCleanup: null };
   /** Periodic refresh that pauses while the browser tab is hidden (no needless server work). */
   function every(ms, fn) {
-    fn();
-    app.timers.push(setInterval(function () { if (!document.hidden) fn(); }, ms));
-    var onVis = function () { if (!document.hidden) fn(); };
+    // a slow answer (weak link, busy server) must not pile up further requests; `fn`
+    // returns its promise. After 30 s the next one goes out anyway.
+    var busy = 0;
+    function run() {
+      if (document.hidden || (busy && Date.now() - busy < 30000)) return;
+      var r = fn();
+      if (!r || !r.then) return;
+      var mine = busy = Date.now();
+      var done = function () { if (busy === mine) busy = 0; };
+      r.then(done, done);
+    }
+    run();
+    app.timers.push(setInterval(run, ms));
+    var onVis = run;
     document.addEventListener('visibilitychange', onVis);
     app.cleanup.push(function () { document.removeEventListener('visibilitychange', onVis); });
   }
@@ -212,6 +223,7 @@
       $('#who').textContent = me.username + ' · ' + (me.role === 'admin' ? 'administrator' : 'viewer');
       $('#login').classList.add('hidden');
       $('#shell').classList.remove('hidden');
+      $('#sidebar a[data-route="logs"]').classList.toggle('hidden', !isAdmin());
       route();
     }).catch(function () {});
   }
@@ -519,7 +531,7 @@
         }).join('') + '</tbody></table>' : '<div class="empty">Nobody is watching right now.</div>';
     }
     function poll() {
-      Promise.all([api('GET', '/api/status'), api('GET', '/api/stats?since=' + lastT)]).then(function (r) {
+      return Promise.all([api('GET', '/api/status'), api('GET', '/api/stats?since=' + lastT)]).then(function (r) {
         status = r[0];
         var h = r[1];
         hist.samples = hist.samples.concat(h.samples).slice(-450);
@@ -911,11 +923,19 @@
         evs.forEach(function (e) { map[e.id] = e; });
         var chMap = {};
         chans.forEach(function (c) { chMap[c.id] = c; });
-        $$('.epg-ev', $('#epg')).forEach(function (d) { d.addEventListener('click', function () { var e = map[d.getAttribute('data-e')]; eventModal(e, chMap[e.channel_id]); }); });
-        $$('.epg-ch', $('#epg')).forEach(function (d) { d.addEventListener('click', function () { location.hash = '#/tv/' + d.getAttribute('data-ch') + '/play'; }); });
+        shown = { events: map, channels: chMap };
         if (nowX > 0) $('#epg').scrollLeft = Math.max(0, nowX - 200);
       }).catch(fail);
     }
+    // one listener for the whole grid instead of one per programme (thousands)
+    var shown = { events: {}, channels: {} };
+    $('#epg').addEventListener('click', function (ev) {
+      var d = ev.target.closest('.epg-ev, .epg-ch');
+      if (!d) return;
+      if (d.classList.contains('epg-ch')) { location.hash = '#/tv/' + d.getAttribute('data-ch') + '/play'; return; }
+      var e = shown.events[d.getAttribute('data-e')];
+      if (e) eventModal(e, shown.channels[e.channel_id]);
+    });
     $('#epg-prev').addEventListener('click', function () { start -= 6 * 3600; render(); });
     $('#epg-next').addEventListener('click', function () { start += 6 * 3600; render(); });
     $('#epg-now').addEventListener('click', function () { start = Math.floor((now() - 3600) / 1800) * 1800; render(); });
@@ -1086,8 +1106,14 @@
         }, 16);
       }
     }
-    document.addEventListener('dragend', function () { scrollDir = 0; });
-    document.addEventListener('drop', function () { scrollDir = 0; });
+    var stopScroll = function () { scrollDir = 0; };
+    document.addEventListener('dragend', stopScroll);
+    document.addEventListener('drop', stopScroll);
+    app.cleanup.push(function () {
+      stopScroll();
+      document.removeEventListener('dragend', stopScroll);
+      document.removeEventListener('drop', stopScroll);
+    });
     function editChannel(c) {
       api('GET', '/api/services').then(function (services) {
         var body = modal('Channel: ' + c.name,
@@ -1696,6 +1722,10 @@
 
   // ------------------------------------------------------------ LOGS
   function pageLogs(view) {
+    if (!isAdmin()) {
+      view.innerHTML = head('Diagnostics', 'Logs', '') + '<div class="panel"><div class="empty">' + esc(T('Administrators only.')) + '</div></div>';
+      return;
+    }
     view.innerHTML = head('Diagnostics', 'Logs', 'What the server is doing: tuners, streams, access, EPG and recordings. The last 4000 entries are kept in memory.',
       '<a class="btn" href="/api/logs/download" download>' + ico('download') + 'Download</a><button class="btn" id="log-clear">Clear view</button>') +
       '<nav class="tabs set-tabs" id="log-cats" aria-label="' + esc(T('Logs')) + '"></nav><div class="panel">' +
@@ -1729,7 +1759,7 @@
       if ($('#log-follow').checked) v.scrollTop = v.scrollHeight;
     }
     function poll() {
-      api('GET', '/api/logs?since=' + since + '&category=' + encodeURIComponent(cat) + '&level=' + level + '&q=' + encodeURIComponent(q) + '&limit=500').then(function (r) {
+      return api('GET', '/api/logs?since=' + since + '&category=' + encodeURIComponent(cat) + '&level=' + level + '&q=' + encodeURIComponent(q) + '&limit=500').then(function (r) {
         cats = r.categories; renderCats();
         if (r.entries.length) {
           since = r.entries[r.entries.length - 1].seq;

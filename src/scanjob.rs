@@ -1,7 +1,7 @@
 //! Scan job started from the panel.
 
 use crate::app::State;
-use crate::dvb::scan::{preset, scan_frequency, systems_order, ScanEntry};
+use crate::dvb::scan::{preset, scan_frequency_verified, systems_order, FoundMux, ScanEntry};
 use crate::dvb::{self, DeliverySystem, TuneParams};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -243,6 +243,7 @@ async fn run(
             let mut seen: std::collections::HashSet<(bool, u64)> =
                 queue.iter().map(|e| e.key()).collect();
             let mut done = 0usize;
+            let mut previous: Option<FoundMux> = None;
             while let Some(entry) = queue.pop_front() {
                 if guard.0.scan_cancel.load(Ordering::Relaxed) {
                     st.scan.cancel.store(true, Ordering::Relaxed);
@@ -267,9 +268,10 @@ async fn run(
                         st.scan.cancel.store(true, Ordering::Relaxed);
                         break;
                     }
-                    match scan_frequency(
+                    match scan_frequency_verified(
                         src.as_mut(),
                         &params,
+                        previous.as_ref(),
                         lock_timeout,
                         Duration::from_secs(12),
                         &guard.0.scan_cancel,
@@ -305,6 +307,8 @@ async fn run(
                             p.muxes_found += 1;
                             p.services_found += found.services.len();
                             p.channels_created += created;
+                            drop(p);
+                            previous = Some(found);
                             break;
                         }
                         Ok(None) => {}

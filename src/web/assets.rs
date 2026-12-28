@@ -2,7 +2,7 @@
 
 use crate::app::State;
 use axum::extract::Path;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -12,6 +12,9 @@ include!(concat!(env!("OUT_DIR"), "/asset_names.rs"));
 const INDEX: &str = include_str!("../../web/index.html");
 const CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/app.css"));
 const JS: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
+// compressed once at build time (best level), sent as is
+const CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
+const JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const FAVICON: &str = include_str!("../../web/favicon.svg");
 const ICON_192: &[u8] = include_bytes!("../../web/icon-192.png");
 const ICON_512: &[u8] = include_bytes!("../../web/icon-512.png");
@@ -124,27 +127,20 @@ async fn manifest(axum::extract::State(state): axum::extract::State<State>) -> R
 
 async fn index() -> Response {
     (
-        [
-            (header::CACHE_CONTROL, "no-cache"),
-            (
-                header::HeaderName::from_static("content-security-policy"),
-                csp(),
-            ),
-        ],
+        [(header::CACHE_CONTROL, "no-cache")],
         Html(INDEX.replace("__ASSETS__", &head_assets())),
     )
         .into_response()
 }
 
-fn csp() -> &'static str {
-    "default-src 'self'; img-src 'self' data: https: http:; media-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'self'"
-}
+pub const CSP: &str =
+    "default-src 'self'; img-src 'self' data: https: http:; media-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
-async fn asset(Path(file): Path<String>) -> Response {
-    let (ct, body) = if file == CSS_NAME {
-        ("text/css; charset=utf-8", CSS)
+async fn asset(headers: HeaderMap, Path(file): Path<String>) -> Response {
+    let (ct, body, gz) = if file == CSS_NAME {
+        ("text/css; charset=utf-8", CSS, CSS_GZ)
     } else if file == JS_NAME {
-        ("application/javascript; charset=utf-8", JS)
+        ("application/javascript; charset=utf-8", JS, JS_GZ)
     } else if file == "favicon.svg" {
         return svg(FAVICON);
     } else if file == "icon-192.png" || file == "icon-512.png" {
@@ -163,14 +159,41 @@ async fn asset(Path(file): Path<String>) -> Response {
     } else {
         return (StatusCode::NOT_FOUND, "").into_response();
     };
+    const FOREVER: &str = "public, max-age=31536000, immutable";
+    if accepts_gzip(&headers) {
+        return (
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::CACHE_CONTROL, FOREVER),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "accept-encoding"),
+            ],
+            gz,
+        )
+            .into_response();
+    }
     (
         [
             (header::CONTENT_TYPE, ct),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::CACHE_CONTROL, FOREVER),
+            (header::VARY, "accept-encoding"),
         ],
         body,
     )
         .into_response()
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|e| {
+                let mut p = e.split(';').map(str::trim);
+                p.next() == Some("gzip")
+                    && !p.any(|q| matches!(q, "q=0" | "q=0.0" | "q=0.00" | "q=0.000"))
+            })
+        })
 }
 
 fn esc(s: &str) -> String {

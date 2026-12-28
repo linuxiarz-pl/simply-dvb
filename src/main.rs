@@ -469,11 +469,20 @@ async fn serve(
         db.create_user("admin", &auth::hash_password(&pw)?, "admin")
             .await?;
         let path = opts.data_dir.join("initial-admin-password.txt");
-        let _ = std::fs::write(&path, format!("admin\n{pw}\n"));
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            // private from the start, not only after a chmod
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut f| {
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    f.write_all(format!("admin\n{pw}\n").as_bytes())
+                });
         }
         tracing::warn!(
             "Created account 'admin' with password: {pw}  (also saved in {})",

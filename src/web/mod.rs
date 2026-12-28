@@ -11,12 +11,14 @@ use crate::auth;
 use crate::db::User;
 use crate::settings::ip_in;
 use axum::extract::{ConnectInfo, Request, State as AxState};
-use axum::http::{Method, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use std::net::SocketAddr;
+use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 
 #[derive(Debug)]
 pub struct ApiError(pub StatusCode, pub String);
@@ -101,8 +103,49 @@ async fn api_guard(
     if mutating && user.role != "admin" && !viewer_ok {
         return ApiError::forbidden().into_response();
     }
+    // these answers contain access tokens, TV user passwords, accounts or the access log
+    if user.role != "admin" && ADMIN_ONLY.contains(&path.trim_end_matches('/')) {
+        return ApiError::forbidden().into_response();
+    }
     req.extensions_mut().insert(CurrentUser(user));
     next.run(req).await
+}
+
+/// Paths a viewer may not even read.
+const ADMIN_ONLY: [&str; 6] = [
+    "/api/backup",
+    "/api/backup/database",
+    "/api/logs",
+    "/api/logs/download",
+    "/api/tokens",
+    "/api/users",
+];
+
+/// Path and query for the log, without credentials.
+fn log_target(path: &str, query: Option<&str>) -> String {
+    let path = if path.starts_with("/watch/") {
+        "/watch/***"
+    } else {
+        path
+    };
+    let query = query
+        .map(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .map(|(k, v)| match &*k {
+                    "token" | "auth" | "ticket" | "share" | "secret" => format!("{k}=***"),
+                    _ => format!("{k}={v}"),
+                })
+                .collect::<Vec<_>>()
+                .join("&")
+        })
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    // decoded values may hold line breaks – one request stays one log line
+    format!("{path}{query}")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Logs every request on the stream port (category "access"), so it is visible what a
@@ -128,24 +171,7 @@ async fn request_log(
     let res = next.run(req).await;
     let status = res.status();
     let path = uri.path();
-    // hide tokens in the logged query string
-    let query = uri
-        .query()
-        .map(|q| {
-            url::form_urlencoded::parse(q.as_bytes())
-                .map(|(k, v)| {
-                    if matches!(&*k, "token" | "auth" | "ticket") {
-                        format!("{k}=***")
-                    } else {
-                        format!("{k}={v}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("&")
-        })
-        .filter(|q| !q.is_empty())
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
+    let target = log_target(path, uri.query());
     let ms = started.elapsed().as_millis();
     let noisy = path.starts_with("/hls/")
         || path.starts_with("/imagecache/")
@@ -153,13 +179,13 @@ async fn request_log(
         || path == "/healthz"
         || path == "/metrics";
     if ms >= 300 {
-        tracing::warn!(target: "access", "slow request: {ip} {method} {path}{query} status {} ({ms} ms) · {ua}", status.as_u16());
+        tracing::warn!(target: "access", "slow request: {ip} {method} {target} status {} ({ms} ms) · {ua}", status.as_u16());
     } else if status.is_client_error() || status.is_server_error() {
-        tracing::warn!(target: "access", "{ip} {method} {path}{query} status {} ({ms} ms) · {ua}", status.as_u16());
+        tracing::warn!(target: "access", "{ip} {method} {target} status {} ({ms} ms) · {ua}", status.as_u16());
     } else if noisy {
-        tracing::debug!(target: "access", "{ip} {method} {path}{query} status {} ({ms} ms) · {ua}", status.as_u16());
+        tracing::debug!(target: "access", "{ip} {method} {target} status {} ({ms} ms) · {ua}", status.as_u16());
     } else {
-        tracing::info!(target: "access", "{ip} {method} {path}{query} status {} ({ms} ms) · {ua}", status.as_u16());
+        tracing::info!(target: "access", "{ip} {method} {target} status {} ({ms} ms) · {ua}", status.as_u16());
     }
     res
 }
@@ -171,7 +197,46 @@ async fn security_headers(req: Request, next: Next) -> Response {
         .or_insert("nosniff".parse().unwrap());
     h.entry("referrer-policy")
         .or_insert("same-origin".parse().unwrap());
+    let html = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/html"));
+    if html {
+        h.entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static(assets::CSP));
+    }
     res
+}
+
+/// Text answers worth compressing (the guide is several MB). Everything else – streams,
+/// recordings, images – passes through untouched.
+#[derive(Clone, Copy)]
+struct TextOnly;
+
+impl Predicate for TextOnly {
+    fn should_compress<B: axum::body::HttpBody>(&self, res: &axum::http::Response<B>) -> bool {
+        SizeAbove::new(1024).should_compress(res)
+            && res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|t| {
+                    [
+                        "application/json",
+                        "application/xml",
+                        "audio/x-mpegurl",
+                        "text/",
+                    ]
+                    .iter()
+                    .any(|p| t.starts_with(p))
+                })
+    }
+}
+
+fn compression() -> CompressionLayer<TextOnly> {
+    CompressionLayer::new()
+        .quality(CompressionLevel::Fastest)
+        .compress_when(TextOnly)
 }
 
 pub fn router(state: State) -> Router {
@@ -285,6 +350,7 @@ pub fn router(state: State) -> Router {
         .merge(shared)
         .merge(assets::routes())
         .layer(middleware::from_fn(security_headers))
+        .layer(compression())
         .with_state(state)
 }
 
@@ -328,6 +394,23 @@ pub fn stream_router(state: State) -> Router {
         .merge(tvhapi::routes())
         .merge(assets::stream_routes())
         .layer(middleware::from_fn(security_headers))
+        .layer(compression())
         .layer(middleware::from_fn_with_state(state.clone(), request_log))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_target;
+
+    #[test]
+    fn credentials_stay_out_of_the_log() {
+        let q = "token=a&auth=b&ticket=c&share=d&secret=e&profile=pass";
+        assert_eq!(
+            log_target("/x", Some(q)),
+            "/x?token=***&auth=***&ticket=***&share=***&secret=***&profile=pass"
+        );
+        assert_eq!(log_target("/watch/abcdef", None), "/watch/***");
+        assert_eq!(log_target("/x", Some("a=1%0A2")), "/x?a=1 2");
+    }
 }

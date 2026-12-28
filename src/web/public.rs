@@ -62,6 +62,13 @@ impl StreamQuery {
             .filter(|s| !s.is_empty())
             .map(|s| url::form_urlencoded::byte_serialize(s.as_bytes()).collect())
     }
+    /// The token or ticket the request came with, URL-safe.
+    fn token_param(&self) -> Option<String> {
+        self.auth()
+            .token
+            .filter(|t| !t.is_empty())
+            .map(|t| url::form_urlencoded::byte_serialize(t.as_bytes()).collect())
+    }
     pub(crate) fn profile(&self) -> Result<String, ApiError> {
         Ok(pipeline::normalize_profile(self.profile.as_deref().unwrap_or("pass")).to_string())
     }
@@ -234,7 +241,13 @@ fn hls_suffix(ctx: &Ctx, q: &StreamQuery, profile: &str) -> String {
     match &ctx.access {
         StreamAccess::Token(t) => parts.push(format!("token={}", t.token)),
         StreamAccess::Share(_) => {
-            parts.push(format!("share={}", q.share.clone().unwrap_or_default()))
+            parts.push(format!("share={}", q.share_param().unwrap_or_default()))
+        }
+        // opened with a playback ticket (VLC): the segments need it as well
+        StreamAccess::Session(_) => {
+            if let Some(t) = q.token_param() {
+                parts.push(format!("ticket={t}"));
+            }
         }
         _ => {}
     }
@@ -482,6 +495,11 @@ pub async fn icon(AxState(state): AxState<State>, Path(id): Path<String>) -> Res
                     [
                         (header::CONTENT_TYPE, ct),
                         (header::CACHE_CONTROL, "public, max-age=3600"),
+                        // an SVG opened directly must not run scripts on the panel's address
+                        (
+                            header::CONTENT_SECURITY_POLICY,
+                            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                        ),
                     ],
                     data,
                 )
@@ -567,7 +585,7 @@ pub async fn recording_playlist(
     let Ok(Some(rec)) = state.db.recording(id).await else {
         return (StatusCode::NOT_FOUND, "").into_response();
     };
-    let url = match &q.token {
+    let url = match q.token_param() {
         Some(t) => format!("file?token={t}"),
         None => "file".to_string(),
     };

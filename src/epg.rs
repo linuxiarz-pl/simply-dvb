@@ -8,7 +8,7 @@ use crate::ts::tables::genre_name;
 use crate::tuner::Priority;
 use anyhow::{bail, Context, Result};
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -39,7 +39,8 @@ pub struct EpgBatch {
 impl EpgSession {
     fn should_mark(&self, mature: bool, new_schedule: bool, at: i64) -> bool {
         let last = self.last_marked.load(Ordering::Relaxed);
-        mature && self.schedule_saved.load(Ordering::Relaxed)
+        mature
+            && self.schedule_saved.load(Ordering::Relaxed)
             && !self.store_failed.load(Ordering::Relaxed)
             && (last == 0 || (new_schedule && at - last >= 60))
     }
@@ -80,7 +81,8 @@ pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<EpgBatch>
             for &(ch, mux) in chs {
                 // EIT p/f and EIT-other remain useful, but do not prove that the
                 // tuned multiplex's own schedule has been collected.
-                schedule |= mux == batch.mux_id && (0x50..=0x5F).contains(&it.table_id)
+                schedule |= mux == batch.mux_id
+                    && (0x50..=0x5F).contains(&it.table_id)
                     && e.start + e.duration > at;
                 out.push(NewEpg {
                     channel_id: ch,
@@ -174,7 +176,10 @@ pub async fn grabber_task(state: State) {
         retry_after.retain(|_, until| *until > Instant::now());
         let s = state.settings();
         if last_cleanup.elapsed() > Duration::from_secs(3600) {
-            let _ = state.db.epg_cleanup(s.epg_keep_past_hours as i64 * 3600).await;
+            let _ = state
+                .db
+                .epg_cleanup(s.epg_keep_past_hours as i64 * 3600)
+                .await;
             last_cleanup = Instant::now();
         }
         if !s.epg_ota_enabled || s.epg_grab_interval_hours == 0 {
@@ -188,7 +193,8 @@ pub async fn grabber_task(state: State) {
                 return;
             }
             let s = state.settings();
-            if !s.epg_ota_enabled || s.epg_grab_interval_hours == 0
+            if !s.epg_ota_enabled
+                || s.epg_grab_interval_hours == 0
                 || state.scan.progress.lock().unwrap().running
             {
                 break;
@@ -199,8 +205,11 @@ pub async fn grabber_task(state: State) {
             let Ok(Some(current)) = state.db.mux(mux.id).await else {
                 continue;
             };
-            if !current.enabled || current.last_epg.is_some_and(|t| now() - t < interval)
-                || retry_after.get(&mux.id).is_some_and(|t| *t > Instant::now())
+            if !current.enabled
+                || current.last_epg.is_some_and(|t| now() - t < interval)
+                || retry_after
+                    .get(&mux.id)
+                    .is_some_and(|t| *t > Instant::now())
                 || state.tuners.is_tuned(mux.id)
             {
                 // A tuned mux is handled by the passive EIT reader, not by a false
@@ -208,7 +217,11 @@ pub async fn grabber_task(state: State) {
                 continue;
             }
             state.epg_status.lock().unwrap().grabbing_mux = Some(mux.id);
-            match state.tuners.subscribe_pids(&current, Priority::Background, Some(vec![])).await {
+            match state
+                .tuners
+                .subscribe_pids(&current, Priority::Background, Some(vec![]))
+                .await
+            {
                 Ok(mut sub) => {
                     tracing::info!("EPG: grabbing from {}", current.params().describe());
                     let dwell = Duration::from_secs(s.epg_grab_seconds as u64);
@@ -246,7 +259,11 @@ pub async fn grabber_task(state: State) {
                     // its final batch. An interrupted/empty grab remains due.
                     let delay = if completed { EPG_RETRY } else { EPG_POLL };
                     retry_after.insert(mux.id, Instant::now() + delay);
-                    tracing::debug!("EPG: finished mux #{} (window completed: {})", mux.id, completed);
+                    tracing::debug!(
+                        "EPG: finished mux #{} (window completed: {})",
+                        mux.id,
+                        completed
+                    );
                 }
                 Err(e) => {
                     let unavailable = e.to_string().starts_with("no free tuner")
@@ -301,8 +318,20 @@ pub async fn import_all(state: &State) {
     st.xmltv_result = results.join("\n");
 }
 
+/// Response body up to `max` bytes; `None` when it is longer.
+pub async fn read_limited(resp: &mut reqwest::Response, max: usize) -> Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len() + chunk.len() > max {
+            return Ok(None);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Some(out))
+}
+
 pub async fn import_url(state: &State, url: &str) -> Result<(usize, usize)> {
-    let resp = state
+    let mut resp = state
         .http
         .get(url)
         .send()
@@ -311,15 +340,20 @@ pub async fn import_url(state: &State, url: &str) -> Result<(usize, usize)> {
     if !resp.status().is_success() {
         bail!("HTTP {}", resp.status());
     }
-    let body = resp.bytes().await?;
-    if body.len() > 200 * 1024 * 1024 {
+    // the limit applies while downloading and unpacking, not after the memory is gone
+    const MAX: usize = 200 * 1024 * 1024;
+    let Some(body) = read_limited(&mut resp, MAX).await? else {
         bail!("XMLTV file too large");
-    }
+    };
     let xml = if body.starts_with(&[0x1F, 0x8B]) {
         let mut s = String::new();
         flate2::read::MultiGzDecoder::new(&body[..])
+            .take(MAX as u64 + 1)
             .read_to_string(&mut s)
             .context("decompressing gzip")?;
+        if s.len() > MAX {
+            bail!("XMLTV file too large");
+        }
         s
     } else {
         String::from_utf8_lossy(&body).into_owned()
@@ -472,7 +506,11 @@ fn attr(e: &quick_xml::events::BytesStart, name: &[u8]) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == name)
-        .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+        .and_then(|a| {
+            a.normalized_value(XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.into_owned())
+        })
 }
 
 /// Channel name normalization for comparisons ("TVP 1 HD" == "tvp1").

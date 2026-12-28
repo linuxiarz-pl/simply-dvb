@@ -3,10 +3,10 @@
 use crate::clients::Clients;
 use crate::db::Db;
 use crate::dvb::{self, AdapterInfo, DeliverySystem};
+use crate::epg::EpgBatch;
 use crate::hls::HlsManager;
 use crate::scanjob::ScanState;
 use crate::settings::Settings;
-use crate::epg::EpgBatch;
 use crate::tuner::TunerManager;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -76,10 +76,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn new(
-        db: Db,
-        opts: Options,
-    ) -> Result<(State, mpsc::UnboundedReceiver<EpgBatch>)> {
+    pub async fn new(db: Db, opts: Options) -> Result<(State, mpsc::UnboundedReceiver<EpgBatch>)> {
         let mut settings: Settings = match db.get_setting("config").await? {
             Some(s) => serde_json::from_str(&s).unwrap_or_default(),
             None => Settings::default(),

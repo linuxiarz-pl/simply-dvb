@@ -17,7 +17,10 @@ pub const PROFILES: &[(&str, &str)] = &[
     ("pass", "Original (no transcoding)"),
     ("aac", "Video unchanged, audio converted to AAC (browsers)"),
     ("h264", "Full transcoding to H.264 720p + AAC"),
-    ("h264_480", "Full transcoding to H.264 480p + AAC (slow connections)"),
+    (
+        "h264_480",
+        "Full transcoding to H.264 480p + AAC (slow connections)",
+    ),
 ];
 
 pub fn valid_profile(p: &str) -> bool {
@@ -445,7 +448,11 @@ mod tests {
         );
         assert_eq!(shell_split("  a  \"b c\" ''"), vec!["a", "b c", ""]);
         assert!(ffmpeg_args("aac", "", 1.0).contains(&"copy".to_string()));
-        let a = ffmpeg_args("h264_480", "-vf yadif=0:-1:1,scale=-2:720 -c:v libx264", 1.0);
+        let a = ffmpeg_args(
+            "h264_480",
+            "-vf yadif=0:-1:1,scale=-2:720 -c:v libx264",
+            1.0,
+        );
         assert!(a.contains(&"yadif=0:-1:1,scale=-2:480".to_string()));
         assert!(a.contains(&"1500k".to_string()));
         let a = args_480("-c:v libx264");

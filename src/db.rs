@@ -330,6 +330,14 @@ pub struct SessionInfo {
     pub user_agent: String,
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct StatusCounts {
+    pub services: i64,
+    pub recordings: i64,
+    pub scheduled: i64,
+    pub recording: i64,
+}
+
 /// A finished viewing session.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct WatchRecord {
@@ -450,6 +458,19 @@ impl Db {
             .execute(&self.pool)
             .await?
             .rows_affected())
+    }
+
+    /// Counts for the overview page, without loading the tables.
+    pub async fn status_counts(&self) -> Result<StatusCounts> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM services) AS services,
+                    COUNT(*) AS recordings,
+                    COALESCE(SUM(status = 'scheduled'), 0) AS scheduled,
+                    COALESCE(SUM(status = 'recording'), 0) AS recording
+             FROM recordings",
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Row counts of the main tables (for `simply-dvb status`).
@@ -595,15 +616,22 @@ impl Db {
 
     pub async fn session_user(&self, token_hash: &str) -> Result<Option<User>> {
         let n = now();
-        let u: Option<User> = sqlx::query_as(
-            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
+        #[derive(FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            user: User,
+            session_seen: i64,
+        }
+        let r: Option<Row> = sqlx::query_as(
+            "SELECT u.*, s.last_seen AS session_seen FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
         )
         .bind(token_hash)
         .bind(n)
         .fetch_optional(&self.pool)
         .await?;
-        if u.is_some() {
-            // "last active" for the device list – at most one write a minute per session
+        if r.as_ref().is_some_and(|r| r.session_seen < n - 60) {
+            // "last active" for the device list – at most one write a minute per session.
+            // Checked first: even an UPDATE that changes nothing waits for the write lock.
             sqlx::query("UPDATE sessions SET last_seen = ? WHERE token_hash = ? AND last_seen < ?")
                 .bind(n)
                 .bind(token_hash)
@@ -611,7 +639,7 @@ impl Db {
                 .execute(&self.pool)
                 .await?;
         }
-        Ok(u)
+        Ok(r.map(|r| r.user))
     }
 
     /// Panel sessions (of one user, or of everybody).
@@ -1139,7 +1167,8 @@ impl Db {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut n = 0;
         // Same test as `overlaps_much`, in SQL: ?1 = new start, ?2 = new stop.
-        const MUCH: &str = "(MIN(stop, ?2) - MAX(start, ?1)) * 2 > MAX(MIN(stop - start, ?2 - ?1), 1)";
+        const MUCH: &str =
+            "(MIN(stop, ?2) - MAX(start, ?1)) * 2 > MAX(MIN(stop - start, ?2 - ?1), 1)";
         for e in events {
             if source == "ota" {
                 // A weaker EIT table (p/f, another multiplex) never replaces or deletes a
@@ -1654,7 +1683,9 @@ mod epg_tests {
         .unwrap();
         assert_eq!(titles(&db, ch).await, ["A", "B", "C"]);
         // a real schedule change still replaces the old event
-        db.upsert_epg(&[ev(ch, t + 3900, t + 5700, "B2", 3)], "ota").await.unwrap();
+        db.upsert_epg(&[ev(ch, t + 3900, t + 5700, "B2", 3)], "ota")
+            .await
+            .unwrap();
         assert_eq!(titles(&db, ch).await, ["A", "B2", "C"]);
     }
 
@@ -1664,25 +1695,38 @@ mod epg_tests {
         let ch = db.create_channel(1, "TVP1", None, "").await.unwrap();
         let t = 2_000_000_000;
         db.upsert_epg(
-            &[ev(ch, t, t + 1800, "S1", 3), ev(ch, t + 1800, t + 3600, "S2", 3)],
+            &[
+                ev(ch, t, t + 1800, "S1", 3),
+                ev(ch, t + 1800, t + 3600, "S2", 3),
+            ],
             "ota",
         )
         .await
         .unwrap();
         // p/f (or EIT-other) with different timing: fills nothing, deletes nothing
-        db.upsert_epg(&[ev(ch, t + 120, t + 3500, "PF", 1)], "ota").await.unwrap();
+        db.upsert_epg(&[ev(ch, t + 120, t + 3500, "PF", 1)], "ota")
+            .await
+            .unwrap();
         assert_eq!(titles(&db, ch).await, ["S1", "S2"]);
         // same start: the weaker table does not overwrite the title either
-        db.upsert_epg(&[ev(ch, t, t + 1800, "PF0", 0)], "ota").await.unwrap();
+        db.upsert_epg(&[ev(ch, t, t + 1800, "PF0", 0)], "ota")
+            .await
+            .unwrap();
         assert_eq!(titles(&db, ch).await, ["S1", "S2"]);
         // but it fills a gap
-        db.upsert_epg(&[ev(ch, t + 3600, t + 5400, "PF2", 1)], "ota").await.unwrap();
+        db.upsert_epg(&[ev(ch, t + 3600, t + 5400, "PF2", 1)], "ota")
+            .await
+            .unwrap();
         assert_eq!(titles(&db, ch).await, ["S1", "S2", "PF2"]);
         // and the schedule later replaces it
-        db.upsert_epg(&[ev(ch, t + 3660, t + 5400, "S3", 3)], "ota").await.unwrap();
+        db.upsert_epg(&[ev(ch, t + 3660, t + 5400, "S3", 3)], "ota")
+            .await
+            .unwrap();
         assert_eq!(titles(&db, ch).await, ["S1", "S2", "S3"]);
         // XMLTV still overrides everything it overlaps
-        db.upsert_epg(&[ev(ch, t + 60, t + 3500, "X", 3)], "xmltv").await.unwrap();
+        db.upsert_epg(&[ev(ch, t + 60, t + 3500, "X", 3)], "xmltv")
+            .await
+            .unwrap();
         assert_eq!(titles(&db, ch).await, ["X", "S3"]);
     }
 }

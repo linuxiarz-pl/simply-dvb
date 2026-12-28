@@ -274,7 +274,9 @@ mod tests {
         // 2 services x (2 p/f + 4 schedule)
         assert_eq!(epg.len(), 12);
         assert_eq!(
-            epg.iter().filter(|e| (0x50..=0x5F).contains(&e.table_id)).count(),
+            epg.iter()
+                .filter(|e| (0x50..=0x5F).contains(&e.table_id))
+                .count(),
             8
         );
         assert!(epg

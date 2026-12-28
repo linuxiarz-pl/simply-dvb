@@ -2,8 +2,8 @@
 //! preempting background jobs (EPG) and collecting EIT.
 
 use crate::db::Mux;
-use crate::epg::{EpgBatch, EpgSession};
 use crate::dvb::{self, AdapterInfo, SignalStatus, TuneParams};
+use crate::epg::{EpgBatch, EpgSession};
 use crate::ts::packet::Aligner;
 use crate::ts::si::SiCollector;
 use anyhow::{anyhow, bail, Result};
@@ -759,7 +759,11 @@ impl TunerManager {
                 if active.subs.lock().unwrap().is_empty() {
                     active.stop.store(true, Ordering::Relaxed);
                     *current = None;
-                    tracing::info!("{}: released EPG tuner ({})", slot.info.id, active.params.describe());
+                    tracing::info!(
+                        "{}: released EPG tuner ({})",
+                        slot.info.id,
+                        active.params.describe()
+                    );
                 }
                 break;
             }

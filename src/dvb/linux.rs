@@ -246,6 +246,16 @@ impl LinuxSource {
         })
     }
 
+    /// Closes the demux and DVR devices together with everything queued in them.
+    /// The kernel buffers survive a retune, so packets of the previous multiplex would
+    /// otherwise be read as if they came from the new frequency.
+    fn close_demux(&mut self) {
+        self.raw(DMX_STOP);
+        self.dvr = None;
+        self.demux = None;
+        self.pids = None;
+    }
+
     fn start_demux(&mut self) -> Result<()> {
         if self.demux.is_some() {
             return Ok(());
@@ -342,6 +352,8 @@ impl Drop for LinuxSource {
 
 impl Source for LinuxSource {
     fn tune(&mut self, p: &TuneParams, timeout: Duration) -> Result<bool> {
+        // opened again by `wait_lock` once the new frequency is locked
+        self.close_demux();
         let mut clear = [DtvProperty::new(DTV_CLEAR, 0)];
         set_props(&self.fe, &mut clear).context("DTV_CLEAR")?;
         if p.delsys == DeliverySystem::Dvbc {

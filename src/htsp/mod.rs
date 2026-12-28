@@ -118,7 +118,7 @@ async fn session(state: State, sock: TcpStream, peer: SocketAddr) -> Result<()> 
     });
     let _writer = Task(writer);
     let mut challenge = [0u8; 32];
-    getrandom::fill(&mut challenge).ok();
+    getrandom::fill(&mut challenge).map_err(|e| anyhow::anyhow!("{e}"))?;
     let open = crate::settings::ip_in(&state.settings().stream_open_cidrs, ip);
     let mut s = Session {
         state,
@@ -142,7 +142,12 @@ async fn session(state: State, sock: TcpStream, peer: SocketAddr) -> Result<()> 
             break;
         }
         let n = u32::from_be_bytes(len) as usize;
-        if n > msg::MAX_MESSAGE {
+        let max = if s.allowed() {
+            msg::MAX_MESSAGE
+        } else {
+            msg::MAX_ANONYMOUS
+        };
+        if n > max {
             anyhow::bail!("message too large ({n} bytes)");
         }
         let mut body = vec![0u8; n];
@@ -188,6 +193,11 @@ impl Session {
         let Some(digest) = m.get_bin("digest") else {
             return;
         };
+        let open = matches!(self.access, Access::Network);
+        if !open && !crate::auth::login_allowed(&self.state, self.ip) {
+            tracing::warn!(target: "access", "HTSP: too many failed logins from {}", self.ip);
+            return;
+        }
         let Ok(tokens) = self.state.db.tokens().await else {
             return;
         };
@@ -224,6 +234,7 @@ impl Session {
             );
             return;
         }
+        crate::auth::login_failed(&self.state, self.ip);
         tracing::warn!(
             target: "access",
             "HTSP authentication failed for '{}' from {} ({})",
@@ -469,13 +480,13 @@ impl Session {
                     .recording(id)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("Recording does not exist"))?;
+                let start = m.get_i64("start").unwrap_or(r.start);
+                let stop = m.get_i64("stop").unwrap_or(r.stop);
+                if stop <= start || stop.saturating_sub(start) > crate::recorder::MAX_SECS {
+                    anyhow::bail!("Invalid time");
+                }
                 st.db
-                    .update_recording_times(
-                        id,
-                        m.get_str("title").unwrap_or(&r.title),
-                        m.get_i64("start").unwrap_or(r.start),
-                        m.get_i64("stop").unwrap_or(r.stop),
-                    )
+                    .update_recording_times(id, m.get_str("title").unwrap_or(&r.title), start, stop)
                     .await?;
                 st.rec_wakeup.notify_one();
                 self.refresh.notify_one();
@@ -589,7 +600,7 @@ impl Session {
                 stop,
             )
         };
-        if stop <= start || stop < now() {
+        if stop <= start || stop < now() || stop.saturating_sub(start) > crate::recorder::MAX_SECS {
             return Ok(Msg::new().int("success", 0).str("error", "Invalid time"));
         }
         let Some(channel) = st.db.channel(channel_id).await? else {
@@ -599,11 +610,11 @@ impl Session {
         };
         let pre = m
             .get_i64("startExtra")
-            .map(|x| x * 60)
+            .map(crate::recorder::padding_secs)
             .unwrap_or(s.recording_pre_padding_min as i64 * 60);
         let post = m
             .get_i64("stopExtra")
-            .map(|x| x * 60)
+            .map(crate::recorder::padding_secs)
             .unwrap_or(s.recording_post_padding_min as i64 * 60);
         let id = st
             .db
@@ -635,6 +646,9 @@ impl Session {
         } else {
             anyhow::bail!("File not found");
         };
+        if self.files.len() >= 32 {
+            anyhow::bail!("Too many open files");
+        }
         let f = std::fs::File::open(&path).map_err(|_| anyhow::anyhow!("File not found"))?;
         let md = f.metadata()?;
         let id = self.next_file;
@@ -974,7 +988,10 @@ async fn metadata_task(
         if !ok {
             return;
         }
-        let recs = st.db.recordings().await.unwrap_or_default();
+        let Ok(recs) = st.db.recordings().await else {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        };
         if !send_diff(
             &tx,
             &mut dvr,
@@ -996,11 +1013,18 @@ async fn metadata_task(
             last_epg = Instant::now();
             epg_sent_ver = ver;
             let horizon = max_time.unwrap_or(t + 7 * 86400).min(t + 14 * 86400);
-            let evs = st
-                .db
-                .epg_range(None, t - 3600, horizon)
-                .await
-                .unwrap_or_default();
+            // a failed read is not an empty guide: that would delete every programme on
+            // the client until the next full refresh
+            let evs = match st.db.epg_range(None, t - 3600, horizon).await {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!("htsp: reading the guide: {e:#}, trying again");
+                    epg_sent_ver = 0;
+                    last_epg = Instant::now() - Duration::from_secs(3600);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            };
             let enabled: std::collections::HashSet<i64> =
                 snap.channels.iter().map(|c| c.id).collect();
             let by_event: HashMap<(i64, i64), i64> = recs
