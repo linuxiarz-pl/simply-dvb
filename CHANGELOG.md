@@ -1,5 +1,27 @@
 # Changelog / Historia zmian
 
+## 0.1.28
+
+### Security
+- The ffmpeg path set in the panel must point to a program called `ffmpeg…`, and the H.264 arguments may only contain encoder options (plus devices under `/dev/dri`): a panel administrator can no longer start another program or open other files and addresses.
+- SQLite updated to 3.54 (CVE-2026-119375) with `sqlx` 0.9; the unmaintained `chrono` replaced with `jiff`. Building needs Rust 1.94.
+
+### Added
+- Channels: entries whose service was not on their multiplex in the last scan are marked “missing from the mux”, with a filter. Nothing is deleted automatically.
+
+### Fixed
+- Stopping, restarting or upgrading the service no longer waits for open streams and TV connections (up to 90 s); they are closed after 3 seconds.
+
+### Bezpieczeństwo
+- Ścieżka ffmpeg ustawiana w panelu musi wskazywać program o nazwie `ffmpeg…`, a argumenty H.264 mogą zawierać tylko opcje kodowania (oraz urządzenia z `/dev/dri`): administrator panelu nie uruchomi już innego programu ani nie otworzy innych plików i adresów.
+- SQLite zaktualizowany do 3.54 (CVE-2026-119375) razem z `sqlx` 0.9; nierozwijane `chrono` zastąpione przez `jiff`. Budowanie wymaga Rusta 1.94.
+
+### Dodano
+- Kanały: wpisy, których usługi nie było na ich multipleksie w ostatnim skanie, są oznaczone „nieobecny na muxie”; jest też filtr. Nic nie jest usuwane automatycznie.
+
+### Poprawki
+- Zatrzymanie, restart i aktualizacja usługi nie czekają już na otwarte strumienie i połączenia TV (do 90 s); są zamykane po 3 sekundach.
+
 ## 0.1.27
 
 ### Fixed

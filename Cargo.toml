@@ -1,8 +1,8 @@
 [package]
 name = "simply-dvb"
-version = "0.1.27"
+version = "0.1.28"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.94"
 description = "simply-dvb - lightweight DVB-T/T2/C server: scanning, HLS, M3U, EPG/XMLTV, recording and a web panel"
 authors = ["Mateusz Gruszczyński"]
 license = "AGPL-3.0-or-later"
@@ -24,13 +24,13 @@ argon2 = "0.5"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "form"] }
 base64 = "0.22"
 bytes = "1.10"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 encoding_rs = "0.8"
 flate2 = "1.1"
 futures-util = "0.3"
 getrandom = "0.3"
 ipnet = { version = "2.11", features = ["serde"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libc = "0.2"
 quick-xml = "0.41"
 regex = "1"
@@ -40,7 +40,7 @@ serde_json = "1.0"
 sha1 = "0.10"
 url = "2"
 sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 subtle = "2.6"
 tokio = { version = "1.45", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "fs", "io-util", "process"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

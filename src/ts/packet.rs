@@ -93,7 +93,7 @@ impl Aligner {
     pub fn push<F: FnMut(&[u8])>(&mut self, data: &[u8], mut f: F) {
         // Fast path: empty buffer and aligned data.
         if self.buf.is_empty()
-            && data.len() % TS_SIZE == 0
+            && data.len().is_multiple_of(TS_SIZE)
             && data.chunks(TS_SIZE).all(|c| c[0] == SYNC)
         {
             for c in data.chunks(TS_SIZE) {

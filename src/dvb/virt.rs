@@ -47,7 +47,7 @@ impl VirtualSource {
     }
 
     fn pace(&mut self, chunk: &[u8]) {
-        for pkt in chunk.chunks_exact(packet::TS_SIZE) {
+        for pkt in chunk.as_chunks::<{ packet::TS_SIZE }>().0 {
             if pkt[0] != packet::SYNC {
                 continue;
             }

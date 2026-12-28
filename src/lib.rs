@@ -3,6 +3,7 @@ pub mod acl;
 pub mod app;
 pub mod auth;
 pub mod clients;
+pub mod clock;
 pub mod db;
 pub mod dvb;
 pub mod epg;

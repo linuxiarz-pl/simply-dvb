@@ -281,7 +281,7 @@ impl Session {
                 });
             }
             "getSysTime" => {
-                let off = chrono::Local::now().offset().local_minus_utc() as i64 / 60;
+                let off = crate::clock::local_offset(now()) / 60;
                 return Ok(Msg::new()
                     .int("time", now())
                     .int("timezone", -off)

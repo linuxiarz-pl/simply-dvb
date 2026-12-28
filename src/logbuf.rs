@@ -166,13 +166,7 @@ impl LogBuffer {
         let g = self.entries.lock().unwrap();
         let mut s = String::with_capacity(g.len() * 100);
         for e in g.iter() {
-            let t = chrono::DateTime::from_timestamp_millis(e.t_ms)
-                .map(|d| {
-                    d.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S%.3f")
-                        .to_string()
-                })
-                .unwrap_or_default();
+            let t = crate::clock::local_ms(e.t_ms, "%Y-%m-%d %H:%M:%S%.3f");
             s.push_str(&format!(
                 "{t} {:5} [{}] {}: {}\n",
                 e.level.to_uppercase(),

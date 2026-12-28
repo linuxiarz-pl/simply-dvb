@@ -223,7 +223,7 @@ pub async fn backup_download(
     std::fs::create_dir_all(&dir).map_err(|e| ApiError::bad(e.to_string()))?;
     let name = format!(
         "simply-dvb-{}.db",
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
+        crate::clock::local(now(), "%Y%m%d-%H%M%S")
     );
     let path = dir.join(format!(".download-{name}"));
     let _ = std::fs::remove_file(&path);
@@ -296,7 +296,7 @@ pub async fn viewing_stats(
     let mut by_hour = [0i64; 24];
     let mut by_day: std::collections::BTreeMap<String, i64> = Default::default();
     let mut total = Agg::default();
-    let offset = chrono::Local::now().offset().local_minus_utc() as i64;
+    let offset = crate::clock::local_offset(to);
     for w in &list {
         let (a, b) = (w.started.max(from), w.ended.min(to));
         if b <= a {
@@ -338,9 +338,7 @@ pub async fn viewing_stats(
             let hour_end = (local / 3600 + 1) * 3600 - offset;
             let seg = hour_end.min(b) - t;
             by_hour[((local / 3600) % 24) as usize] += seg;
-            let day = chrono::DateTime::from_timestamp(local, 0)
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_default();
+            let day = crate::clock::utc(local, "%Y-%m-%d");
             *by_day.entry(day).or_default() += seg;
             t += seg;
         }
@@ -1242,6 +1240,9 @@ pub async fn channels(AxState(state): AxState<State>) -> ApiResult<Value> {
                 if let Some(m) = muxes.get(&s.mux_id) {
                     v["mux"] = json!(m.params().describe());
                     v["mux_id"] = json!(m.id);
+                    // the last scan of this mux read its programme list and the service was
+                    // not on it: moved away, or put there by a mistaken scan (before 0.1.27)
+                    v["missing"] = json!(m.last_scan.is_some_and(|t| s.last_seen < t));
                 }
             }
             let evs = by_ch.get(&c.id).cloned().unwrap_or_default();
@@ -2255,7 +2256,7 @@ pub async fn backup(AxState(state): AxState<State>) -> Result<Response, ApiError
     });
     let name = format!(
         "simply-dvb-backup-{}.json",
-        chrono::Local::now().format("%Y%m%d-%H%M")
+        crate::clock::local(now(), "%Y%m%d-%H%M")
     );
     Ok((
         [
@@ -2293,7 +2294,7 @@ pub async fn restore(AxState(state): AxState<State>, Json(b): Json<Backup>) -> A
     let mut tx = state.db.pool.begin().await.map_err(anyhow::Error::from)?;
     let e = |x: sqlx::Error| ApiError::from(anyhow::Error::from(x));
     for t in ["autorec", "channels", "services", "muxes", "access_tokens"] {
-        sqlx::query(&format!("DELETE FROM {t}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {t}")))
             .execute(&mut *tx)
             .await
             .map_err(e)?;

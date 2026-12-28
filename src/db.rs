@@ -6,7 +6,7 @@ use crate::ts::tables::PmtStream;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{ConnectOptions, FromRow, SqlitePool};
+use sqlx::{AssertSqlSafe, ConnectOptions, FromRow, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -19,7 +19,7 @@ pub fn medium_of(p: &TuneParams) -> &'static str {
 }
 
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    crate::clock::now()
 }
 
 #[derive(Clone)]
@@ -486,7 +486,7 @@ impl Db {
             "users",
             "access_tokens",
         ] {
-            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {t}"))
+            let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {t}")))
                 .fetch_one(&self.pool)
                 .await
                 .unwrap_or(-1);
@@ -1175,10 +1175,10 @@ impl Db {
                 // stronger one: it only fills gaps. Otherwise a slightly different p/f or
                 // EIT-other entry deletes schedule events that are not sent again (unchanged
                 // sections are skipped), leaving holes.
-                let stronger: Option<i64> = sqlx::query_scalar(&format!(
+                let stronger: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
                     "SELECT 1 FROM epg_events WHERE channel_id = ?3 AND source = 'ota' AND start != ?1
                        AND start < ?2 AND stop > ?1 AND ota_rank > ?4 AND {MUCH} LIMIT 1"
-                ))
+                )))
                 .bind(e.start)
                 .bind(e.stop)
                 .bind(e.channel_id)
@@ -1190,10 +1190,10 @@ impl Db {
                 }
                 // remove events this one really replaces (schedule change), not neighbours
                 // that merely touch it
-                sqlx::query(&format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "DELETE FROM epg_events WHERE channel_id = ?3 AND source = 'ota' AND start != ?1
                        AND start < ?2 AND stop > ?1 AND ota_rank <= ?4 AND {MUCH}"
-                ))
+                )))
                 .bind(e.start)
                 .bind(e.stop)
                 .bind(e.channel_id)

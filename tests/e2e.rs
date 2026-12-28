@@ -32,7 +32,7 @@ async fn setup() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let mux_dir = dir.path().join("muxes");
     std::fs::create_dir_all(&mux_dir).unwrap();
-    let t = chrono::Utc::now().timestamp();
+    let t = simply_dvb::clock::now();
     let mut m = GenMux::sample(0x0003, 0x0451, &["TVP1 HD", "Polsat Śląsk", "TVN"], t);
     m.other_muxes = vec![(0x0004, 610_000_000)];
     std::fs::write(mux_dir.join("538.ts"), m.generate(40)).unwrap();
@@ -264,6 +264,25 @@ async fn full_flow() {
     .await;
     let chans = json_of(&env.lan, Method::GET, "/api/channels", &c, None).await;
     assert_eq!(chans[0]["id"].as_i64().unwrap(), id2);
+
+    // a service that was not on its mux in the last scan is marked
+    assert!(chans
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["missing"] == false));
+    let seen = |by: i64| {
+        sqlx::query("UPDATE services SET last_seen = last_seen + ? WHERE id = (SELECT service_id FROM channels WHERE id = ?)")
+            .bind(by)
+            .bind(id1)
+            .execute(&env.state.db.pool)
+    };
+    seen(-86_400).await.unwrap();
+    let list = json_of(&env.lan, Method::GET, "/api/channels", &c, None).await;
+    for x in list.as_array().unwrap() {
+        assert_eq!(x["missing"], x["id"] == id1);
+    }
+    seen(86_400).await.unwrap();
 
     // a viewer cannot change the configuration
     let vc = login(&env.lan, "widz", "haslo-widza").await;
@@ -744,7 +763,7 @@ async fn full_flow() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     // manual recording (about 8 s of stream at 4x speed)
-    let now = chrono::Utc::now().timestamp();
+    let now = simply_dvb::clock::now();
     let rec = json_of(
         &env.lan,
         Method::POST,

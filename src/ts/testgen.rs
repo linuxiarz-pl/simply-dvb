@@ -159,7 +159,7 @@ impl GenMux {
         let nit_sec = self.nit();
         let eit_secs = self.eit();
         let mut out = Vec::with_capacity(ts.len() + ts.len() / 20);
-        for (i, p) in ts.chunks_exact(188).enumerate() {
+        for (i, p) in ts.as_chunks::<188>().0.iter().enumerate() {
             if i % every.max(1) == 0 {
                 nit.psi(&nit_sec, &mut out);
                 for e in &eit_secs {

@@ -397,8 +397,7 @@ pub fn parse_xmltv_time(s: &str) -> Option<i64> {
     } else {
         "%Y%m%d%H%M"
     };
-    let naive = chrono::NaiveDateTime::parse_from_str(dt, fmt).ok()?;
-    let mut t = naive.and_utc().timestamp();
+    let mut t = crate::clock::parse_utc(dt, fmt)?;
     if let Some(o) = off {
         let (sign, digits) = match o.as_bytes().first() {
             Some(b'+') => (1, &o[1..]),
@@ -648,9 +647,7 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn xmltv_time(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0)
-        .map(|d| d.format("%Y%m%d%H%M%S +0000").to_string())
-        .unwrap_or_default()
+    crate::clock::utc(t, "%Y%m%d%H%M%S +0000")
 }
 
 /// Generates XMLTV for enabled channels.

@@ -60,7 +60,9 @@ fn utf8(b: &[u8]) -> String {
 
 fn ucs2(b: &[u8]) -> String {
     let units: Vec<u16> = b
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| ((c[0] as u16) << 8) | c[1] as u16)
         .collect();
     String::from_utf16_lossy(&units)

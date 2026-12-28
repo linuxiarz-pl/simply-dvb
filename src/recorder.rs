@@ -339,13 +339,7 @@ async fn record(state: &State, r: Recording, stop: Arc<AtomicBool>) -> Result<St
     let end = r.stop + r.post_padding;
     let dir = state.recordings_dir();
     tokio::fs::create_dir_all(&dir).await?;
-    let when = chrono::DateTime::from_timestamp(r.start, 0)
-        .map(|d| {
-            d.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d_%H%M")
-                .to_string()
-        })
-        .unwrap_or_default();
+    let when = crate::clock::local(r.start, "%Y-%m-%d_%H%M");
     let file = dir.join(format!(
         "{}_{}_{}_{}.ts",
         when,

@@ -45,7 +45,9 @@ pub fn parse_pat(s: &Section) -> Option<Pat> {
     }
     let programs = s
         .body()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| (u16be(c), u16be(&c[2..]) & 0x1FFF))
         .collect();
     Some(Pat {
@@ -361,12 +363,12 @@ pub fn parse_nit(s: &Section) -> Option<Nit> {
                         if v.len() < off {
                             continue;
                         }
-                        for c in v[off..].chunks_exact(4) {
+                        for c in v[off..].as_chunks::<4>().0 {
                             t.lcn
                                 .push((u16be(c), u16be(&c[2..]) & 0x03FF, c[2] & 0x80 != 0));
                         }
                     } else {
-                        for c in v.chunks_exact(4) {
+                        for c in v.as_chunks::<4>().0 {
                             t.lcn
                                 .push((u16be(c), u16be(&c[2..]) & 0x03FF, c[2] & 0x80 != 0));
                         }

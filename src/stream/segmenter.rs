@@ -51,7 +51,7 @@ impl Segmenter {
         let mut scratch = std::mem::take(&mut self.scratch);
         self.filter.push(pkt, &mut scratch);
         let mut result = None;
-        for p in scratch.chunks_exact(packet::TS_SIZE) {
+        for p in scratch.as_chunks::<{ packet::TS_SIZE }>().0 {
             if let Some(seg) = self.push_filtered(p) {
                 result = Some(seg);
             }

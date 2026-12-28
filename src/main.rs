@@ -338,7 +338,7 @@ async fn run() -> Result<()> {
         }
         Cmd::GenDemo { out } => {
             std::fs::create_dir_all(&out)?;
-            let t = chrono::Utc::now().timestamp();
+            let t = simply_dvb::clock::now();
             let muxes: [(u32, u16, u16, [&str; 2]); 2] = [
                 (538, 0x0001, 0x0101, ["Demo Jeden HD", "Demo Info"]),
                 (554, 0x0002, 0x0201, ["Demo Sport HD", "Demo Kino"]),
@@ -669,8 +669,21 @@ async fn serve(
         st.hls.stop_all();
         let _ = stop_tx.send(true);
     });
-    while let Some(r) = servers.join_next().await {
-        r??;
+    let mut stopping = stop_rx.clone();
+    let finish = async {
+        while let Some(r) = servers.join_next().await {
+            r??;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        r = finish => r?,
+        // a TV keeps its stream and HTSP connection open for hours: without a limit a
+        // restart or package upgrade waits until systemd kills the process (90 s)
+        _ = async {
+            let _ = stopping.wait_for(|v| *v).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } => tracing::info!("closing the remaining connections"),
     }
     state.tuners.shutdown();
     Ok(())

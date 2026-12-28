@@ -702,7 +702,7 @@ pub async fn database(db: &Db, opts: &Options, cmd: DbCmd) -> Result<()> {
                     std::fs::create_dir_all(&dir)?;
                     dir.join(format!(
                         "simply-dvb-{}.db",
-                        chrono::Local::now().format("%Y%m%d-%H%M%S")
+                        simply_dvb::clock::local(simply_dvb::clock::now(), "%Y%m%d-%H%M%S")
                     ))
                 }
             };
@@ -735,7 +735,7 @@ pub fn restore(opts: &Options, file: &Path) -> Result<()> {
     if path.exists() {
         let keep = opts.data_dir.join(format!(
             "simply-dvb.db.before-restore-{}",
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
+            simply_dvb::clock::local(simply_dvb::clock::now(), "%Y%m%d-%H%M%S")
         ));
         std::fs::rename(&path, &keep)?;
         println!("Current database kept as {}", keep.display());
@@ -948,13 +948,12 @@ pub fn fix_db_ownership(opts: &Options) {
 }
 
 fn fmt_time(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0)
-        .map(|d| {
-            d.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
-        .unwrap_or_else(|| "-".into())
+    let s = simply_dvb::clock::local(t, "%Y-%m-%d %H:%M");
+    if s.is_empty() {
+        "-".into()
+    } else {
+        s
+    }
 }
 
 fn mib(b: u64) -> String {

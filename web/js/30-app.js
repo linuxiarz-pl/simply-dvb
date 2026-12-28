@@ -950,7 +950,7 @@
       isAdmin() ? '<button class="btn" id="ch-icons">Find icons</button><button class="btn" id="ch-add">+ Add from services</button><button class="btn" id="ch-renum">Renumber 1..n</button>' : '') +
       '<div class="panel"><div class="filters" id="ch-filters"></div><div class="table-wrap" id="ch-table"></div></div>';
     var channels = [];
-    var F = { q: '', kind: '', grp: '', state: '', hideScrambled: false, hideBroken: false, noIcon: false, noEpg: false };
+    var F = { q: '', kind: '', grp: '', state: '', hideScrambled: false, hideBroken: false, noIcon: false, noEpg: false, missing: false };
     try { Object.assign(F, JSON.parse(localStorage.getItem('sdvb-chfilter') || '{}'), { q: '' }); } catch (e) {}
     /** Why a channel cannot play: no bound service. */
     function problem(c) {
@@ -975,6 +975,7 @@
         if (F.hideBroken && problem(c)) return false;
         if (F.noIcon && c.icon) return false;
         if (F.noEpg && c.now) return false;
+        if (F.missing && !c.missing) return false;
         return true;
       });
     }
@@ -993,6 +994,7 @@
         chk('hideBroken', 'Hide broken', count(function (c) { return !!problem(c); })) +
         chk('noIcon', 'Only without icon', count(function (c) { return !c.icon; })) +
         chk('noEpg', 'Only without EPG now', count(function (c) { return !c.now; })) +
+        (F.missing || count(function (c) { return c.missing; }) ? chk('missing', 'Only missing from the mux', count(function (c) { return c.missing; })) : '') +
         '<span class="spacer"></span><span class="muted small mono" id="chf-count"></span>' +
         (isAdmin() && count(unknownStreams) ? '<button class="btn small" id="ch-probe">' + esc(T('Detect streams')) + ' (' + count(unknownStreams) + ')</button>' : '') +
         (isAdmin() ? '<button class="btn small" data-bulk="on">Enable shown</button><button class="btn small" data-bulk="off">Disable shown</button><button class="btn small danger" data-bulk="del">Delete shown</button>' : '');
@@ -1032,7 +1034,8 @@
           var s = c.service || {};
           var pr = problem(c);
           return '<tr data-id="' + c.id + '" draggable="' + (isAdmin() ? 'true' : 'false') + '"' + (c.enabled ? '' : ' class="off"') + '><td class="drag">' + ico('grip') + '</td><td class="num">' + (isAdmin() ? '<input class="num-in mono" type="number" min="1" max="99999" value="' + c.number + '" data-num="' + c.id + '" title="' + esc(T('Type a number and press Enter: the channel moves there, the following ones move down by one up to the first free number')) + '">' : c.number) + '</td><td>' + logo(c) + '</td><td><b>' + esc(c.name) + '</b>' +
-            (pr ? ' <span class="pill err">' + esc(T(pr)) + '</span>' : '') + (!pr && unknownStreams(c) ? ' <span class="pill" title="' + esc(T('The scan did not see this service\'s stream list in time. It is filled in when the channel is played or with “Detect streams”.')) + '">' + esc(T('streams unknown')) + '</span>' : '') + (s.scrambled ? ' <span class="pill warn">scrambled</span>' : '') + (c.kind === 'radio' ? ' <span class="pill">radio</span>' : '') + '</td><td>' + esc(c.grp) + '</td>' +
+            (pr ? ' <span class="pill err">' + esc(T(pr)) + '</span>' : '') +
+            (c.missing ? ' <span class="pill warn" title="' + esc(T('The last scan of this mux did not find the service. It has moved to another mux or was added by mistake; if a correct entry exists, this one can be deleted.')) + '">' + esc(T('missing from the mux')) + '</span>' : '') + (!pr && unknownStreams(c) ? ' <span class="pill" title="' + esc(T('The scan did not see this service\'s stream list in time. It is filled in when the channel is played or with “Detect streams”.')) + '">' + esc(T('streams unknown')) + '</span>' : '') + (s.scrambled ? ' <span class="pill warn">scrambled</span>' : '') + (c.kind === 'radio' ? ' <span class="pill">radio</span>' : '') + '</td><td>' + esc(c.grp) + '</td>' +
             '<td class="small mono">' + esc([s.video].concat(s.audio || []).filter(Boolean).join(' · ')) + '</td><td class="small muted">' + esc(c.mux || '') + '</td>' +
             '<td class="small">' + (c.now ? esc(c.now.title) : '<span class="muted">–</span>') + '</td>' +
             '<td>' + sw(c.enabled, 'data-en="' + c.id + '"' + (isAdmin() ? '' : ' disabled')) + '</td>' +
