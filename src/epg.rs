@@ -2,7 +2,7 @@
 //! importing external XMLTV sources and exporting XMLTV.
 
 use crate::app::State;
-use crate::db::{eit_rank, now, Channel, NewEpg};
+use crate::db::{eit_rank, now, Channel, EpgSource, NewEpg};
 use crate::ts::si::EpgItem;
 use crate::ts::tables::genre_name;
 use crate::tuner::Priority;
@@ -101,12 +101,13 @@ pub async fn writer_task(state: State, mut rx: mpsc::UnboundedReceiver<EpgBatch>
             let began = Instant::now();
             // The batch cannot be fetched again from the reader, so a transient
             // "database is locked" (scan, XMLTV import, cleanup) must not lose it.
-            let mut res = state.db.upsert_epg(&out, "ota").await;
+            let ota_first = state.settings.read().unwrap().xmltv_fill_only;
+            let mut res = state.db.upsert_epg(&out, EpgSource::Ota, ota_first).await;
             for delay in [1u64, 2, 4, 8] {
                 let Err(e) = &res else { break };
                 tracing::debug!("storing EPG failed, retrying in {delay} s: {e:#}");
                 tokio::time::sleep(Duration::from_secs(delay)).await;
-                res = state.db.upsert_epg(&out, "ota").await;
+                res = state.db.upsert_epg(&out, EpgSource::Ota, ota_first).await;
             }
             let ms = began.elapsed().as_millis();
             if ms > 300 {
@@ -356,9 +357,10 @@ pub async fn import_url(state: &State, url: &str) -> Result<(usize, usize)> {
         }
         s
     } else {
-        String::from_utf8_lossy(&body).into_owned()
+        String::from_utf8(body)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     };
-    import_xml(state, &xml).await
+    import_xml(state, xml).await
 }
 
 #[derive(Debug, Default)]
@@ -414,6 +416,16 @@ pub fn parse_xmltv_time(s: &str) -> Option<i64> {
 }
 
 pub fn parse_xmltv(xml: &str) -> Result<XmltvData> {
+    parse_xmltv_part(xml, true, |_, _| true)
+}
+
+/// Reads the channels (when wanted) and the programmes `keep(channel, stop)` asks for.
+/// Public guides hold hundreds of channels; only the few used here should cost memory.
+fn parse_xmltv_part(
+    xml: &str,
+    with_channels: bool,
+    keep: impl Fn(&str, i64) -> bool,
+) -> Result<XmltvData> {
     let mut r = Reader::from_str(xml);
     let mut data = XmltvData::default();
     let mut cur_chan: Option<(String, Vec<String>)> = None;
@@ -423,6 +435,10 @@ pub fn parse_xmltv(xml: &str) -> Result<XmltvData> {
     loop {
         match r.read_event()? {
             Event::Start(e) if e.name().as_ref() == b"channel" => {
+                if !with_channels {
+                    r.read_to_end(e.name())?;
+                    continue;
+                }
                 cur_chan = Some((attr(&e, b"id").unwrap_or_default(), vec![]));
             }
             Event::Start(e) if e.name().as_ref() == b"programme" => {
@@ -436,6 +452,10 @@ pub fn parse_xmltv(xml: &str) -> Result<XmltvData> {
                 p.stop = attr(&e, b"stop")
                     .and_then(|s| parse_xmltv_time(&s))
                     .unwrap_or(0);
+                if !keep(&p.channel, p.stop) {
+                    r.read_to_end(e.name())?;
+                    continue;
+                }
                 cur_prog = Some(p);
             }
             Event::Start(e) => {
@@ -594,40 +614,48 @@ pub async fn xmltv_channels(state: &State) -> Vec<(String, Vec<String>)> {
         .unwrap_or_default()
 }
 
-pub async fn import_xml(state: &State, xml: &str) -> Result<(usize, usize)> {
-    let data = parse_xmltv(xml)?;
-    remember_channels(state, &data.channels).await;
+/// Imports an XMLTV document. Returns (channels matched, programmes stored).
+pub async fn import_xml(state: &State, xml: String) -> Result<(usize, usize)> {
     let channels = state.db.channels().await?;
-    let map = map_xmltv_channels(&channels, &data.channels);
-    let horizon = now() - 6 * 3600;
-    let mut events = Vec::new();
-    for p in &data.programmes {
-        if p.stop < horizon {
-            continue;
-        }
-        let Some(ids) = map.get(&p.channel) else {
-            continue;
-        };
-        for &ch in ids {
-            events.push(NewEpg {
-                channel_id: ch,
-                start: p.start,
-                stop: p.stop,
-                title: p.title.clone(),
-                summary: p.sub_title.clone(),
-                description: p.desc.clone(),
-                genre: p.category.clone(),
-                rating: None,
-                rank: 3,
-            });
-        }
-    }
+    // tens of megabytes of XML: not on the threads that serve the streams
+    let (chans, map, programmes) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let chans = parse_xmltv_part(&xml, true, |_, _| false)?.channels;
+        let map = map_xmltv_channels(&channels, &chans);
+        let horizon = now() - 6 * 3600;
+        let programmes = parse_xmltv_part(&xml, false, |ch, stop| {
+            stop >= horizon && map.contains_key(ch)
+        })?
+        .programmes;
+        Ok((chans, map, programmes))
+    })
+    .await??;
+    remember_channels(state, &chans).await;
+    let ota_first = state.settings().xmltv_fill_only;
     let matched: usize = map.values().map(|v| v.len()).sum();
-    let n = events.len();
-    for chunk in events.chunks(2000) {
-        state.db.upsert_epg(chunk, "xmltv").await?;
+    let mut stored = 0;
+    for part in programmes.chunks(1000) {
+        let mut events = Vec::with_capacity(part.len());
+        for p in part {
+            for &ch in map.get(&p.channel).into_iter().flatten() {
+                events.push(NewEpg {
+                    channel_id: ch,
+                    start: p.start,
+                    stop: p.stop,
+                    title: p.title.clone(),
+                    summary: p.sub_title.clone(),
+                    description: p.desc.clone(),
+                    genre: p.category.clone(),
+                    rating: None,
+                    rank: 3,
+                });
+            }
+        }
+        stored += state
+            .db
+            .upsert_epg(&events, EpgSource::Xmltv, ota_first)
+            .await?;
     }
-    Ok((matched, n))
+    Ok((matched, stored))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -764,6 +792,11 @@ mod tests {
         assert_eq!(d.programmes.len(), 1);
         assert_eq!(d.programmes[0].title, "Kawa & herbata");
         assert_eq!(d.programmes[0].stop - d.programmes[0].start, 3600);
+        // only what is asked for
+        let d = parse_xmltv_part(xml, false, |ch, _| ch != "TVP1.pl").unwrap();
+        assert!(d.channels.is_empty() && d.programmes.is_empty());
+        let d = parse_xmltv_part(xml, false, |ch, _| ch == "TVP1.pl").unwrap();
+        assert_eq!(d.programmes.len(), 1);
         assert_eq!(norm_name("TVP 1 HD"), norm_name("tvp1"));
         assert_eq!(norm_name("Polsat Śląsk"), "polsatslask");
         assert_eq!(xml_escape("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&apos;");

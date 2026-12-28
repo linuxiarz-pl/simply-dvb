@@ -12,6 +12,10 @@ pub struct XmltvSource {
     pub enabled: bool,
 }
 
+fn no() -> bool {
+    false
+}
+
 fn yes() -> bool {
     true
 }
@@ -66,6 +70,10 @@ pub struct Settings {
     pub epg_keep_past_hours: u32,
     pub xmltv_sources: Vec<XmltvSource>,
     pub xmltv_interval_hours: u32,
+    /// XMLTV only fills the gaps in the broadcast EPG instead of replacing it. On for new
+    /// installations; a configuration saved by an older version keeps its behaviour.
+    #[serde(default = "no")]
+    pub xmltv_fill_only: bool,
 
     /// Icon URL templates: {slug} – the channel name as e.g. "tvp-1-hd".
     pub icon_sources: Vec<String>,
@@ -128,6 +136,7 @@ impl Default for Settings {
             epg_keep_past_hours: 12,
             xmltv_sources: vec![],
             xmltv_interval_hours: 12,
+            xmltv_fill_only: true,
             icon_sources: vec![
                 "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/poland/{slug}-pl.png".into(),
                 "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/international/{slug}-int.png".into(),
@@ -315,6 +324,7 @@ mod tests {
         // missing JSON fields are filled with defaults
         let p: Settings = serde_json::from_str(r#"{"server_name":"x"}"#).unwrap();
         assert_eq!(p.hls_window, 8);
+        assert!(!p.xmltv_fill_only && Settings::default().xmltv_fill_only);
     }
 
     #[test]

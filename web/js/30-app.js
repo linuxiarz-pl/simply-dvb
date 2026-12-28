@@ -2200,8 +2200,9 @@
         '</div></div>' +
         '<div class="panel" data-sec="epg"><header><h2>XMLTV</h2>' + (isAdmin() ? '<div class="actions"><button class="btn small" id="xmltv-now">Import XMLTV now</button></div>' : '') + '</header><div class="form-grid">' +
         field('xmltv_interval_hours', 'Import XMLTV every (h)', 'number') +
+        field('xmltv_fill_only', 'Only fill the gaps in the broadcast EPG', 'bool', 'XMLTV is used where the broadcast has no programme. Off = XMLTV replaces the broadcast EPG on every matched channel.') +
         '<label class="full">XMLTV sources (one URL per line, .xml or .xml.gz)<textarea name="xmltv_sources" placeholder="https://epg.ovh/pl.xml">' + esc(cur.xmltv_sources.map(function (s) { return (s.enabled ? '' : '# ') + s.url; }).join('\n')) + '</textarea>' +
-        '<span class="hint">Channels are matched by the channel’s “EPG ID” or by name. A line starting with # is disabled. XMLTV data takes precedence over EIT.</span></label>' +
+        '<span class="hint">Channels are matched by the channel’s “EPG ID” or by name. A line starting with # is disabled.</span></label>' +
         '<div class="full small muted" id="xmltv-status"></div></div></div>' +
         '<div class="panel" data-sec="epg"><header><h2>EPG retention</h2></header><div class="form-grid">' + field('epg_keep_past_hours', 'Keep past programmes (h)', 'number') + '</div></div>' +
         '<div class="panel" data-sec="epg"><header><h2>Channel icons</h2></header><div class="form-grid"><label class="full">Icon URL templates<textarea name="icon_sources">' + esc(cur.icon_sources.join('\n')) + '</textarea>' +

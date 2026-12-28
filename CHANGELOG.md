@@ -1,5 +1,25 @@
 # Changelog / Historia zmian
 
+## 0.1.29
+
+### Added
+- XMLTV can only fill the gaps in the broadcast EPG (Settings › EPG & icons). On for new installations; existing ones keep XMLTV in first place until it is switched. A change of sources or of this setting starts an import at once.
+
+### Fixed
+- XMLTV import of large public guides (tens of MB, hundreds of channels) keeps only the programmes of matched channels in memory and no longer runs on the threads that serve streams.
+- With XMLTV in first place, a broadcast programme with a slightly different start no longer appears next to the XMLTV one.
+- XMLTV programmes that run a minute or two into the next one no longer delete each other.
+- A description is not carried over to another programme that takes the same place.
+
+### Dodano
+- XMLTV może tylko uzupełniać braki w EPG z anteny (Ustawienia › EPG i ikony). Włączone w nowych instalacjach; w istniejących XMLTV ma pierwszeństwo, dopóki tego nie zmienisz. Zmiana źródeł lub tej opcji od razu uruchamia import.
+
+### Poprawki
+- Import dużych publicznych EPG w XMLTV (dziesiątki MB, setki kanałów) trzyma w pamięci tylko audycje dopasowanych kanałów i nie działa już na wątkach obsługujących strumienie.
+- Gdy XMLTV ma pierwszeństwo, audycja z anteny o nieco innym początku nie pojawia się już obok tej z XMLTV.
+- Audycje z XMLTV zachodzące o minutę–dwie na następną już się wzajemnie nie kasują.
+- Opis nie przechodzi na inną audycję, która zajęła to samo miejsce.
+
 ## 0.1.28
 
 ### Security

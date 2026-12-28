@@ -229,9 +229,18 @@ impl AppState {
         self.tuners
             .pid_filter
             .store(s.tuner_pid_filter, Ordering::Relaxed);
-        let ffmpeg_changed = self.settings.read().unwrap().ffmpeg_path != s.ffmpeg_path;
+        let (ffmpeg_changed, xmltv_changed) = {
+            let old = self.settings.read().unwrap();
+            (
+                old.ffmpeg_path != s.ffmpeg_path,
+                old.xmltv_sources != s.xmltv_sources || old.xmltv_fill_only != s.xmltv_fill_only,
+            )
+        };
         *self.settings.write().unwrap() = s;
         self.acl_refresh.notify_one();
+        if xmltv_changed {
+            self.xmltv_wakeup.notify_one();
+        }
         if ffmpeg_changed {
             self.detect_ffmpeg().await;
         }

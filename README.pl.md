@@ -260,7 +260,7 @@ Interfejs, komunikaty serwera i logi są po angielsku; tłumaczenia to pliki JSO
 * **Z eteru (EIT)** – zbierane podczas oglądania i w kolejnych przebiegach po MUX-ach z włączonymi kanałami (*Ustawienia → EPG*). Domyślnie co 3 godziny, 90 sekund na MUX. Po pobraniu tuner jest zwalniany bez podtrzymania, jeśli nie korzysta z niego inny klient. Oglądanie i nagrywanie mają pierwszeństwo. Nieudane lub puste pobrania są ponawiane po około 15 minutach (brak wolnego tunera lub przerwanie: około minuty). Data aktualizacji jest zapisywana po pełnym czasie zbierania i udanym zapisie danych EIT schedule z danego MUX-a. Nie oznacza to gwarancji kompletności wszystkich sekcji EIT. Wartość 0 godzin wyłącza pobieranie w tle, pozostawiając pasywne zbieranie podczas oglądania. Istniejące ustawienia pozostają bez zmian.
 * **Z linku XMLTV** – np. `https://epg.ovh/pl.xml` (lub inny dostawca; obsługiwane `.xml` i `.xml.gz`).
   Kanały dopasowują się po nazwie; gdy nazwa się różni, wybierz identyfikator w polu *Identyfikator EPG*
-  kanału (podpowiedzi pochodzą z zaimportowanych źródeł). Dane XMLTV mają pierwszeństwo przed EIT.
+  kanału (podpowiedzi pochodzą z zaimportowanych źródeł). Opcja *Tylko uzupełniaj braki w EPG z anteny* decyduje, czy XMLTV jest używane tylko tam, gdzie nadawca nie podaje audycji, czy zastępuje jego EPG.
 
 ## Si2168 – wskazówki
 

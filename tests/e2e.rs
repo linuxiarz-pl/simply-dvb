@@ -901,7 +901,7 @@ async fn xmltv_import_maps_channels() {
     let xml = r#"<tv><channel id="TVP1.pl"><display-name>TVP1</display-name></channel>
       <programme start="20990101060000 +0100" stop="20990101070000 +0100" channel="TVP1.pl"><title>Teleexpress</title><desc>Wiadomości</desc></programme>
       <programme start="20990101070000 +0100" stop="20990101080000 +0100" channel="Nieznany"><title>X</title></programme></tv>"#;
-    let (matched, n) = epg::import_xml(&env.state, xml).await.unwrap();
+    let (matched, n) = epg::import_xml(&env.state, xml.to_string()).await.unwrap();
     assert_eq!((matched, n), (1, 1));
     let ev = json_of(
         &env.lan,

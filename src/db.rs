@@ -368,6 +368,23 @@ pub struct NewEpg {
     pub rank: i64,
 }
 
+/// Where a programme comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EpgSource {
+    /// EIT of a multiplex
+    Ota,
+    Xmltv,
+}
+
+impl EpgSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            EpgSource::Ota => "ota",
+            EpgSource::Xmltv => "xmltv",
+        }
+    }
+}
+
 /// Strength of an EIT table: own schedule > other mux's schedule > own p/f > other p/f.
 pub fn eit_rank(table_id: u8) -> i64 {
     match table_id {
@@ -1162,81 +1179,104 @@ impl Db {
 
     // ------------------------------------------------------------ EPG
 
-    /// Stores EPG. `ota = true` does not overwrite XMLTV data.
-    pub async fn upsert_epg(&self, events: &[NewEpg], source: &str) -> Result<usize> {
+    /// Stores programmes from one source. `ota_first` says which one wins where both know
+    /// a programme: the broadcast (XMLTV only fills the gaps) or XMLTV.
+    pub async fn upsert_epg(
+        &self,
+        events: &[NewEpg],
+        source: EpgSource,
+        ota_first: bool,
+    ) -> Result<usize> {
+        // Same test as `overlaps_much`, in SQL: ?1 = new start, ?2 = new stop.
+        macro_rules! clash {
+            ($head:literal, $which:literal) => {
+                concat!(
+                    $head,
+                    " FROM epg_events WHERE channel_id = ?3 AND start < ?2 AND stop > ?1 AND ",
+                    $which,
+                    " AND (MIN(stop, ?2) - MAX(start, ?1)) * 2 > MAX(MIN(stop - start, ?2 - ?1), 1)"
+                )
+            };
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut n = 0;
-        // Same test as `overlaps_much`, in SQL: ?1 = new start, ?2 = new stop.
-        const MUCH: &str =
-            "(MIN(stop, ?2) - MAX(start, ?1)) * 2 > MAX(MIN(stop - start, ?2 - ?1), 1)";
         for e in events {
-            if source == "ota" {
-                // A weaker EIT table (p/f, another multiplex) never replaces or deletes a
-                // stronger one: it only fills gaps. Otherwise a slightly different p/f or
-                // EIT-other entry deletes schedule events that are not sent again (unchanged
-                // sections are skipped), leaving holes.
-                let stronger: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT 1 FROM epg_events WHERE channel_id = ?3 AND source = 'ota' AND start != ?1
-                       AND start < ?2 AND stop > ?1 AND ota_rank > ?4 AND {MUCH} LIMIT 1"
-                )))
-                .bind(e.start)
-                .bind(e.stop)
-                .bind(e.channel_id)
-                .bind(e.rank)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if stronger.is_some() {
+            // 1. Is there something stronger in this place already? For the broadcast that
+            //    is also a better EIT table: a weaker one (p/f, another multiplex) only
+            //    fills gaps, otherwise a slightly different p/f entry deletes schedule
+            //    events that are not sent again (unchanged sections are skipped).
+            let stronger = match (source, ota_first) {
+                (EpgSource::Ota, true) => Some(clash!(
+                    "SELECT 1",
+                    "source = 'ota' AND start != ?1 AND ota_rank > ?4"
+                )),
+                (EpgSource::Ota, false) => Some(clash!(
+                    "SELECT 1",
+                    "(source != 'ota' OR (start != ?1 AND ota_rank > ?4))"
+                )),
+                (EpgSource::Xmltv, true) => Some(clash!("SELECT 1", "source = 'ota' AND ?4 = ?4")),
+                (EpgSource::Xmltv, false) => None,
+            };
+            if let Some(q) = stronger {
+                let found: Option<i64> = sqlx::query_scalar(q)
+                    .bind(e.start)
+                    .bind(e.stop)
+                    .bind(e.channel_id)
+                    .bind(e.rank)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if found.is_some() {
                     continue;
                 }
-                // remove events this one really replaces (schedule change), not neighbours
-                // that merely touch it
-                sqlx::query(AssertSqlSafe(format!(
-                    "DELETE FROM epg_events WHERE channel_id = ?3 AND source = 'ota' AND start != ?1
-                       AND start < ?2 AND stop > ?1 AND ota_rank <= ?4 AND {MUCH}"
-                )))
-                .bind(e.start)
-                .bind(e.stop)
-                .bind(e.channel_id)
-                .bind(e.rank)
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                // XMLTV takes precedence over everything that overlaps it
-                sqlx::query("DELETE FROM epg_events WHERE channel_id = ? AND start < ? AND stop > ? AND start != ?")
-                    .bind(e.channel_id)
-                    .bind(e.stop)
-                    .bind(e.start)
-                    .bind(e.start)
-                    .execute(&mut *tx)
-                    .await?;
             }
-            let q = if source == "ota" {
-                "INSERT INTO epg_events(channel_id, start, stop, title, summary, description, genre, rating, source, ota_rank)
-                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(channel_id, start) DO UPDATE SET stop = excluded.stop, title = excluded.title,
-                   summary = excluded.summary, description = CASE WHEN excluded.description != '' THEN excluded.description ELSE epg_events.description END,
-                   genre = excluded.genre, rating = excluded.rating, ota_rank = excluded.ota_rank
-                 WHERE epg_events.source = 'ota' AND excluded.ota_rank >= epg_events.ota_rank"
-            } else {
-                "INSERT INTO epg_events(channel_id, start, stop, title, summary, description, genre, rating, source, ota_rank)
-                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(channel_id, start) DO UPDATE SET stop = excluded.stop, title = excluded.title,
-                   summary = excluded.summary, description = excluded.description, genre = excluded.genre,
-                   rating = excluded.rating, source = excluded.source, ota_rank = excluded.ota_rank"
+            // 2. Remove what this programme replaces – for the broadcast not the neighbours
+            //    that merely touch it.
+            let replaced = match source {
+                EpgSource::Ota => clash!(
+                    "DELETE",
+                    "start != ?1 AND (source != 'ota' OR ota_rank <= ?4)"
+                ),
+                // broadcast programmes left here overlap only a little when they come first
+                EpgSource::Xmltv if ota_first => {
+                    clash!("DELETE", "start != ?1 AND source != 'ota' AND ?4 = ?4")
+                }
+                // guides, too, let programmes run a minute into the next one
+                EpgSource::Xmltv => clash!("DELETE", "start != ?1 AND ?4 = ?4"),
             };
-            let r = sqlx::query(q)
-                .bind(e.channel_id)
+            sqlx::query(replaced)
                 .bind(e.start)
                 .bind(e.stop)
-                .bind(&e.title)
-                .bind(&e.summary)
-                .bind(&e.description)
-                .bind(&e.genre)
-                .bind(e.rating)
-                .bind(source)
+                .bind(e.channel_id)
                 .bind(e.rank)
                 .execute(&mut *tx)
                 .await?;
+            // 3. Store it. What may be overwritten at the same start was settled in step 1,
+            //    except between EIT tables. A description missing from the new entry is kept
+            //    as long as it is still the same programme.
+            let r = sqlx::query(
+                "INSERT INTO epg_events(channel_id, start, stop, title, summary, description, genre, rating, source, ota_rank)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(channel_id, start) DO UPDATE SET stop = excluded.stop, title = excluded.title,
+                   summary = excluded.summary,
+                   description = CASE WHEN excluded.description != '' OR excluded.title != epg_events.title
+                     THEN excluded.description ELSE epg_events.description END,
+                   genre = excluded.genre, rating = excluded.rating, source = excluded.source,
+                   ota_rank = excluded.ota_rank
+                 WHERE excluded.source != epg_events.source OR excluded.source != 'ota'
+                   OR excluded.ota_rank >= epg_events.ota_rank",
+            )
+            .bind(e.channel_id)
+            .bind(e.start)
+            .bind(e.stop)
+            .bind(&e.title)
+            .bind(&e.summary)
+            .bind(&e.description)
+            .bind(&e.genre)
+            .bind(e.rating)
+            .bind(source.as_str())
+            .bind(e.rank)
+            .execute(&mut *tx)
+            .await?;
             n += r.rows_affected() as usize;
         }
         tx.commit().await?;
@@ -1677,15 +1717,20 @@ mod epg_tests {
                 ev(ch, t + 3600, t + 5460, "B", 3),
                 ev(ch, t + 5400, t + 7260, "C", 3),
             ],
-            "ota",
+            EpgSource::Ota,
+            false,
         )
         .await
         .unwrap();
         assert_eq!(titles(&db, ch).await, ["A", "B", "C"]);
         // a real schedule change still replaces the old event
-        db.upsert_epg(&[ev(ch, t + 3900, t + 5700, "B2", 3)], "ota")
-            .await
-            .unwrap();
+        db.upsert_epg(
+            &[ev(ch, t + 3900, t + 5700, "B2", 3)],
+            EpgSource::Ota,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(titles(&db, ch).await, ["A", "B2", "C"]);
     }
 
@@ -1699,34 +1744,88 @@ mod epg_tests {
                 ev(ch, t, t + 1800, "S1", 3),
                 ev(ch, t + 1800, t + 3600, "S2", 3),
             ],
-            "ota",
+            EpgSource::Ota,
+            false,
         )
         .await
         .unwrap();
         // p/f (or EIT-other) with different timing: fills nothing, deletes nothing
-        db.upsert_epg(&[ev(ch, t + 120, t + 3500, "PF", 1)], "ota")
+        db.upsert_epg(&[ev(ch, t + 120, t + 3500, "PF", 1)], EpgSource::Ota, false)
             .await
             .unwrap();
         assert_eq!(titles(&db, ch).await, ["S1", "S2"]);
         // same start: the weaker table does not overwrite the title either
-        db.upsert_epg(&[ev(ch, t, t + 1800, "PF0", 0)], "ota")
+        db.upsert_epg(&[ev(ch, t, t + 1800, "PF0", 0)], EpgSource::Ota, false)
             .await
             .unwrap();
         assert_eq!(titles(&db, ch).await, ["S1", "S2"]);
         // but it fills a gap
-        db.upsert_epg(&[ev(ch, t + 3600, t + 5400, "PF2", 1)], "ota")
-            .await
-            .unwrap();
+        db.upsert_epg(
+            &[ev(ch, t + 3600, t + 5400, "PF2", 1)],
+            EpgSource::Ota,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(titles(&db, ch).await, ["S1", "S2", "PF2"]);
         // and the schedule later replaces it
-        db.upsert_epg(&[ev(ch, t + 3660, t + 5400, "S3", 3)], "ota")
-            .await
-            .unwrap();
+        db.upsert_epg(
+            &[ev(ch, t + 3660, t + 5400, "S3", 3)],
+            EpgSource::Ota,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(titles(&db, ch).await, ["S1", "S2", "S3"]);
         // XMLTV still overrides everything it overlaps
-        db.upsert_epg(&[ev(ch, t + 60, t + 3500, "X", 3)], "xmltv")
+        db.upsert_epg(&[ev(ch, t + 60, t + 3500, "X", 3)], EpgSource::Xmltv, false)
             .await
             .unwrap();
         assert_eq!(titles(&db, ch).await, ["X", "S3"]);
+    }
+
+    /// XMLTV only fills the gaps, in whatever order the two sources arrive.
+    #[tokio::test]
+    async fn xmltv_fills_gaps_only() {
+        let db = Db::memory().await.unwrap();
+        let ch = db.create_channel(1, "TVP1", None, "").await.unwrap();
+        let t = 2_000_000_000;
+        let h = 3600;
+        let xmltv = [
+            ev(ch, t, t + h, "x0", 3),
+            ev(ch, t + h, t + 2 * h, "x1", 3),
+            ev(ch, t + 2 * h - 60, t + 3 * h, "x2", 3),
+        ];
+        db.upsert_epg(&xmltv, EpgSource::Xmltv, true).await.unwrap();
+        assert_eq!(titles(&db, ch).await, ["x0", "x1", "x2"]);
+        // the broadcast takes its place back: same start, and a shifted one
+        let ota = [
+            ev(ch, t, t + h, "A", 3),
+            ev(ch, t + h + 300, t + 2 * h, "B", 1),
+        ];
+        db.upsert_epg(&ota, EpgSource::Ota, true).await.unwrap();
+        assert_eq!(titles(&db, ch).await, ["A", "B", "x2"]);
+        // the next import does not touch it, but updates its own entries
+        let mut again = xmltv.clone();
+        again[2].title = "x2 new".into();
+        db.upsert_epg(&again, EpgSource::Xmltv, true).await.unwrap();
+        assert_eq!(titles(&db, ch).await, ["A", "B", "x2 new"]);
+    }
+
+    /// XMLTV first: a broadcast entry with another start does not appear next to it.
+    #[tokio::test]
+    async fn preferred_xmltv_is_not_doubled() {
+        let db = Db::memory().await.unwrap();
+        let ch = db.create_channel(1, "TVP1", None, "").await.unwrap();
+        let t = 2_000_000_000;
+        db.upsert_epg(&[ev(ch, t, t + 3600, "x", 3)], EpgSource::Xmltv, false)
+            .await
+            .unwrap();
+        for start in [t, t + 300] {
+            db.upsert_epg(&[ev(ch, start, t + 3600, "ota", 3)], EpgSource::Ota, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(titles(&db, ch).await, ["x"]);
     }
 }
